@@ -1,131 +1,176 @@
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { usePartySocket } from "partysocket/react";
-import React, { useState } from "react";
-import {
-  BrowserRouter,
-  Routes,
-  Route,
-  Navigate,
-  useParams,
-} from "react-router";
-import { nanoid } from "nanoid";
+import usePartySocket from "partysocket/react";
 
-import { names, type ChatMessage, type Message } from "../shared";
+type Role = "owner" | "mod" | "member";
+
+interface ChatMsg {
+  id: string;
+  user: string;
+  role: Role;
+  text: string;
+  ts: number;
+}
+
+interface Session {
+  username: string;
+  role: Role;
+  token: string;
+}
 
 function App() {
-  const [name] = useState(names[Math.floor(Math.random() * names.length)]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const { room } = useParams();
+  const [session, setSession] = useState<Session | null>(() => {
+    try {
+      const saved = localStorage.getItem("cf_chat_session");
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [input, setInput] = useState("");
+  const [whitelist, setWhitelist] = useState(false);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const socket = usePartySocket({
     party: "chat",
-    room,
-    onMessage: (evt) => {
-      const message = JSON.parse(evt.data as string) as Message;
-      if (message.type === "add") {
-        const foundIndex = messages.findIndex((m) => m.id === message.id);
-        if (foundIndex === -1) {
-          // probably someone else who added a message
-          setMessages((messages) => [
-            ...messages,
-            {
-              id: message.id,
-              content: message.content,
-              user: message.user,
-              role: message.role,
-            },
-          ]);
-        } else {
-          // this usually means we ourselves added a message
-          // and it was broadcasted back
-          // so let's replace the message with the new message
-          setMessages((messages) => {
-            return messages
-              .slice(0, foundIndex)
-              .concat({
-                id: message.id,
-                content: message.content,
-                user: message.user,
-                role: message.role,
-              })
-              .concat(messages.slice(foundIndex + 1));
-          });
-        }
-      } else if (message.type === "update") {
-        setMessages((messages) =>
-          messages.map((m) =>
-            m.id === message.id
-              ? {
-                  id: message.id,
-                  content: message.content,
-                  user: message.user,
-                  role: message.role,
-                }
-              : m,
-          ),
-        );
-      } else {
-        setMessages(message.messages);
+    room: "main",
+    onMessage(evt) {
+      const data = JSON.parse(evt.data);
+      if (data.type === "init") {
+        setMessages(data.messages || []);
+        setWhitelist(!!data.whitelist);
+      } else if (data.type === "add") {
+        setMessages((prev) => [...prev, data.message]);
+      } else if (data.type === "delete") {
+        setMessages((prev) => prev.filter((m) => m.id !== data.id));
+      } else if (data.type === "whitelist") {
+        setWhitelist(!!data.enabled);
+      } else if (data.type === "error") {
+        alert(data.message);
       }
     },
   });
 
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    const res = await fetch("/parties/chat/main/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setAuthError(data.error || "Login failed.");
+      return;
+    }
+    const nextSession = { username: data.username, role: data.role, token: data.token };
+    setSession(nextSession);
+    try {
+      localStorage.setItem("cf_chat_session", JSON.stringify(nextSession));
+    } catch {}
+  }
+
+  function sendChat(e: React.FormEvent) {
+    e.preventDefault();
+    if (!input.trim() || !session) return;
+    socket.send(JSON.stringify({ type: "chat", token: session.token, text: input }));
+    setInput("");
+  }
+
+  function logout() {
+    setSession(null);
+    try {
+      localStorage.removeItem("cf_chat_session");
+    } catch {}
+  }
+
+  if (!session) {
+    return (
+      <div style={{ maxWidth: 360, margin: "40px auto", fontFamily: "sans-serif", padding: 16 }}>
+        <h3>{mode === "login" ? "Sign In to Chat" : "Create Chat Account"}</h3>
+        <form onSubmit={handleAuth} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <input placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} required />
+          <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          {authError && <div style={{ color: "crimson", fontSize: 13 }}>{authError}</div>}
+          <button type="submit">{mode === "login" ? "Sign In" : "Register"}</button>
+        </form>
+        <p style={{ fontSize: 13, marginTop: 12 }}>
+          {mode === "login" ? "Need an account? " : "Already have an account? "}
+          <a href="#" onClick={(e) => { e.preventDefault(); setMode(mode === "login" ? "register" : "login"); }}>
+            {mode === "login" ? "Register" : "Sign In"}
+          </a>
+        </p>
+      </div>
+    );
+  }
+
+  const canMod = session.role === "owner" || session.role === "mod";
+
   return (
-    <div className="chat container">
-      {messages.map((message) => (
-        <div key={message.id} className="row message">
-          <div className="two columns user">{message.user}</div>
-          <div className="ten columns">{message.content}</div>
+    <div style={{ display: "flex", flexDirection: "column", height: "96vh", fontFamily: "sans-serif", padding: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #ddd", paddingBottom: 6 }}>
+        <div>
+          <strong>{session.username}</strong>{" "}
+          <span style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: "#eee" }}>
+            {session.role.toUpperCase()}
+          </span>
         </div>
-      ))}
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const content = e.currentTarget.elements.namedItem(
-            "content",
-          ) as HTMLInputElement;
-          const chatMessage: ChatMessage = {
-            id: nanoid(8),
-            content: content.value,
-            user: name,
-            role: "user",
-          };
-          setMessages((messages) => [...messages, chatMessage]);
-          // we could broadcast the message here
+        <div style={{ display: "flex", gap: 6 }}>
+          {session.role === "owner" && (
+            <button onClick={() => socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))}>
+              Whitelist: {whitelist ? "ON" : "OFF"}
+            </button>
+          )}
+          <button onClick={logout}>Log out</button>
+        </div>
+      </div>
 
-          socket.send(
-            JSON.stringify({
-              type: "add",
-              ...chatMessage,
-            } satisfies Message),
-          );
+      <div style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
+        {messages.map((m) => (
+          <div key={m.id} style={{ marginBottom: 8, display: "flex", justifyContent: "space-between" }}>
+            <div>
+              {m.role !== "member" && (
+                <span style={{ fontSize: 10, fontWeight: "bold", color: m.role === "owner" ? "#b45309" : "#1d4ed8", marginRight: 5 }}>
+                  [{m.role.toUpperCase()}]
+                </span>
+              )}
+              <strong>{m.user}:</strong> <span>{m.text}</span>
+            </div>
+            {canMod && (
+              <button
+                onClick={() => socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))}
+                style={{ border: "none", background: "transparent", color: "#999", cursor: "pointer" }}
+                title="Delete message"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </div>
 
-          content.value = "";
-        }}
-      >
+      <form onSubmit={sendChat} style={{ display: "flex", gap: 6 }}>
         <input
-          type="text"
-          name="content"
-          className="ten columns my-input-text"
-          placeholder={`Hello ${name}! Type a message...`}
-          autoComplete="off"
+          style={{ flex: 1, padding: 8 }}
+          placeholder={session.role === "owner" ? "Message or /mod, /ban, /wl <user>..." : "Type a message..."}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
         />
-        <button type="submit" className="send-message two columns">
-          Send
-        </button>
+        <button type="submit">Send</button>
       </form>
     </div>
   );
 }
 
-// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-createRoot(document.getElementById("root")!).render(
-  <BrowserRouter>
-    <Routes>
-      <Route path="/" element={<Navigate to={`/${nanoid()}`} />} />
-      <Route path="/:room" element={<App />} />
-      <Route path="*" element={<Navigate to="/" />} />
-    </Routes>
-  </BrowserRouter>,
-);
+createRoot(document.getElementById("root")!).render(<App />);
