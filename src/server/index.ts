@@ -20,7 +20,9 @@ interface ChatMsg {
 async function hashPass(password: string): Promise<string> {
   const data = new TextEncoder().encode(password + "cf-chat-salt-v1");
   const buf = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export class Chat extends Server {
@@ -63,7 +65,10 @@ export class Chat extends Server {
 
   private getUser(username: string): UserRow | null {
     const rows = this.ctx.storage.sql
-      .exec(`SELECT username, password_hash, role, banned FROM users WHERE lower(username) = lower(?)`, username)
+      .exec(
+        `SELECT username, password_hash, role, banned FROM users WHERE lower(username) = lower(?)`,
+        username
+      )
       .toArray() as unknown as UserRow[];
     return rows[0] ?? null;
   }
@@ -84,14 +89,15 @@ export class Chat extends Server {
       whitelisted: wlSet.has(u.username.toLowerCase()),
     }));
 
-    // Also include whitelisted usernames that haven't registered yet
     for (const r of wlRows) {
       if (!users.some((u) => u.username.toLowerCase() === r.username.toLowerCase())) {
         list.push({ username: r.username, role: "member", banned: false, whitelisted: true });
       }
     }
 
-    connection.send(JSON.stringify({ type: "admin_data", users: list, whitelist: this.getWhitelistEnabled() }));
+    connection.send(
+      JSON.stringify({ type: "admin_data", users: list, whitelist: this.getWhitelistEnabled() })
+    );
   }
 
   async onRequest(request: Request): Promise<Response> {
@@ -104,12 +110,17 @@ export class Chat extends Server {
       };
       const cleanName = (username || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
       if (cleanName.length < 2 || cleanName.length > 20 || !password || password.length < 4) {
-        return Response.json({ error: "Username must be 2-20 chars (letters/numbers) and password 4+ chars." }, { status: 400 });
+        return Response.json(
+          { error: "Username must be 2-20 chars (letters/numbers) and password 4+ chars." },
+          { status: 400 }
+        );
       }
 
       const existing = this.getUser(cleanName);
       const pwHash = await hashPass(password);
-      const userCount = (this.ctx.storage.sql.exec(`SELECT COUNT(*) as c FROM users`).one() as { c: number }).c;
+      const userCount = (
+        this.ctx.storage.sql.exec(`SELECT COUNT(*) as c FROM users`).one() as { c: number }
+      ).c;
 
       if (mode === "register") {
         if (existing) return Response.json({ error: "Username already taken." }, { status: 400 });
@@ -118,7 +129,10 @@ export class Chat extends Server {
             .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, cleanName)
             .toArray();
           if (allowed.length === 0) {
-            return Response.json({ error: "Whitelist is ON. Ask the owner to whitelist your username first." }, { status: 403 });
+            return Response.json(
+              { error: "Whitelist is ON. Ask the owner to whitelist your username first." },
+              { status: 403 }
+            );
           }
         }
         const role: Role = userCount === 0 ? "owner" : "member";
@@ -139,7 +153,10 @@ export class Chat extends Server {
       }
       if (existing.role !== "owner" && this.getWhitelistEnabled()) {
         const allowed = this.ctx.storage.sql
-          .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, existing.username)
+          .exec(
+            `SELECT username FROM whitelist WHERE lower(username) = lower(?)`,
+            existing.username
+          )
           .toArray();
         if (allowed.length === 0) {
           return Response.json({ error: "Whitelist is currently ON." }, { status: 403 });
@@ -156,8 +173,12 @@ export class Chat extends Server {
   }
 
   onConnect(connection: Connection) {
+    const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
     const history = this.ctx.storage.sql
-      .exec(`SELECT id, user, role, text, ts FROM messages ORDER BY ts DESC LIMIT 60`)
+      .exec(
+        `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
+        fiveDaysAgo
+      )
       .toArray()
       .reverse();
     connection.send(
@@ -176,29 +197,14 @@ export class Chat extends Server {
       data = JSON.parse(raw);
     } catch {
       return;
-      if (data.type === "change_own_pass") {
-  const oldPass = String(data.oldPass || "");
-  const newPass = String(data.newPass || "");
-  if (newPass.length < 4) {
-    connection.send(JSON.stringify({ type: "error", message: "New password must be 4+ characters." }));
-    return;
-  }
-  const oldHash = await hashPass(oldPass);
-  if (oldHash !== user.password_hash) {
-    connection.send(JSON.stringify({ type: "error", message: "Current password is incorrect." }));
-    return;
-  }
-  const newHash = await hashPass(newPass);
-  this.ctx.storage.sql.exec(`UPDATE users SET password_hash = ? WHERE username = ?`, newHash, user.username);
-  connection.send(JSON.stringify({ type: "pass_changed", token: `${user.username}:${newHash}` }));
-}
-
     }
 
     const [rawUser, rawHash] = String(data.token || "").split(":");
     const user = rawUser ? this.getUser(rawUser) : null;
     if (!user || user.password_hash !== rawHash || user.banned) {
-      connection.send(JSON.stringify({ type: "error", message: "Authentication failed or banned." }));
+      connection.send(
+        JSON.stringify({ type: "error", message: "Authentication failed or banned." })
+      );
       return;
     }
 
@@ -231,9 +237,8 @@ export class Chat extends Server {
         msg.text,
         msg.ts
       );
-     const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
-
+      const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+      this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
       this.broadcast(JSON.stringify({ type: "add", message: msg }));
     }
 
@@ -244,12 +249,14 @@ this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
 
     if (data.type === "toggle_whitelist" && user.role === "owner") {
       const next = this.getWhitelistEnabled() ? "0" : "1";
-      this.ctx.storage.sql.exec(`UPDATE config SET value = ? WHERE key = 'whitelist_enabled'`, next);
+      this.ctx.storage.sql.exec(
+        `UPDATE config SET value = ? WHERE key = 'whitelist_enabled'`,
+        next
+      );
       this.broadcast(JSON.stringify({ type: "whitelist", enabled: next === "1" }));
       this.sendAdminData(connection);
     }
 
-    // Private Admin/Mod Panel Actions (never broadcast to chat)
     if (data.type === "get_admin_data" && (user.role === "owner" || user.role === "mod")) {
       this.sendAdminData(connection);
     }
@@ -261,11 +268,19 @@ this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
 
       if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
         const nextRole = targetUser.role === "mod" ? "member" : "mod";
-        this.ctx.storage.sql.exec(`UPDATE users SET role = ? WHERE lower(username) = lower(?)`, nextRole, target);
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET role = ? WHERE lower(username) = lower(?)`,
+          nextRole,
+          target
+        );
       } else if (action === "toggle_ban" && targetUser && targetUser.role !== "owner") {
         if (user.role === "mod" && targetUser.role === "mod") return;
         const nextBan = targetUser.banned ? 0 : 1;
-        this.ctx.storage.sql.exec(`UPDATE users SET banned = ? WHERE lower(username) = lower(?)`, nextBan, target);
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET banned = ? WHERE lower(username) = lower(?)`,
+          nextBan,
+          target
+        );
       } else if (action === "toggle_wl" && user.role === "owner" && target) {
         const exists = this.ctx.storage.sql
           .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, target)
@@ -279,17 +294,55 @@ this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
         const newPass = String(data.newPass || "");
         if (newPass.length >= 4) {
           const newHash = await hashPass(newPass);
-          this.ctx.storage.sql.exec(`UPDATE users SET password_hash = ? WHERE lower(username) = lower(?)`, newHash, target);
+          this.ctx.storage.sql.exec(
+            `UPDATE users SET password_hash = ? WHERE lower(username) = lower(?)`,
+            newHash,
+            target
+          );
         }
-      } else if (action === "delete_user" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
+      } else if (
+        action === "delete_user" &&
+        user.role === "owner" &&
+        targetUser &&
+        targetUser.role !== "owner"
+      ) {
         this.ctx.storage.sql.exec(`DELETE FROM users WHERE lower(username) = lower(?)`, target);
         this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
       } else if (action === "clear_chat" && (user.role === "owner" || user.role === "mod")) {
         this.ctx.storage.sql.exec(`DELETE FROM messages`);
-        this.broadcast(JSON.stringify({ type: "init", messages: [], whitelist: this.getWhitelistEnabled() }));
+        this.broadcast(
+          JSON.stringify({ type: "init", messages: [], whitelist: this.getWhitelistEnabled() })
+        );
       }
 
       this.sendAdminData(connection);
+    }
+
+    if (data.type === "change_own_pass") {
+      const oldPass = String(data.oldPass || "");
+      const newPass = String(data.newPass || "");
+      if (newPass.length < 4) {
+        connection.send(
+          JSON.stringify({ type: "error", message: "New password must be 4+ characters." })
+        );
+        return;
+      }
+      const oldHash = await hashPass(oldPass);
+      if (oldHash !== user.password_hash) {
+        connection.send(
+          JSON.stringify({ type: "error", message: "Current password is incorrect." })
+        );
+        return;
+      }
+      const newHash = await hashPass(newPass);
+      this.ctx.storage.sql.exec(
+        `UPDATE users SET password_hash = ? WHERE username = ?`,
+        newHash,
+        user.username
+      );
+      connection.send(
+        JSON.stringify({ type: "pass_changed", token: `${user.username}:${newHash}` })
+      );
     }
   }
 }
