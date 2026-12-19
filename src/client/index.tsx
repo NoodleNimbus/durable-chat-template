@@ -65,6 +65,16 @@ function App() {
       } else if (data.type === "admin_data") {
         setAdminUsers(data.users || []);
         setWhitelist(!!data.whitelist);
+      } else if (data.type === "pass_changed") {
+        setSession((prev) => {
+          if (!prev) return null;
+          const updated = { ...prev, token: data.token };
+          try {
+            localStorage.setItem("cf_chat_session", JSON.stringify(updated));
+          } catch {}
+          return updated;
+        });
+        alert("Password updated!");
       } else if (data.type === "error") {
         alert(data.message);
       }
@@ -110,7 +120,24 @@ function App() {
 
   function runAdminAction(action: string, target?: string, extra?: Record<string, string>) {
     if (!session) return;
-    socket.send(JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra }));
+    socket.send(
+      JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra })
+    );
+  }
+
+  function handleChangeOwnPass() {
+    if (!session) return;
+    const oldPass = prompt("Enter your CURRENT password:");
+    if (!oldPass) return;
+    const newPass = prompt("Enter your NEW password (min 4 chars):");
+    if (!newPass) return;
+    if (newPass.length < 4) {
+      alert("New password must be at least 4 characters.");
+      return;
+    }
+    socket.send(
+      JSON.stringify({ type: "change_own_pass", token: session.token, oldPass, newPass })
+    );
   }
 
   function logout() {
@@ -126,14 +153,31 @@ function App() {
       <div style={{ maxWidth: 360, margin: "40px auto", fontFamily: "sans-serif", padding: 16 }}>
         <h3>{mode === "login" ? "Sign In to Chat" : "Create Chat Account"}</h3>
         <form onSubmit={handleAuth} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <input placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} required />
-          <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          <input
+            placeholder="Username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+          <input
+            type="password"
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
           {authError && <div style={{ color: "crimson", fontSize: 13 }}>{authError}</div>}
           <button type="submit">{mode === "login" ? "Sign In" : "Register"}</button>
         </form>
         <p style={{ fontSize: 13, marginTop: 12 }}>
           {mode === "login" ? "Need an account? " : "Already have an account? "}
-          <a href="#" onClick={(e) => { e.preventDefault(); setMode(mode === "login" ? "register" : "login"); }}>
+          <a
+            href="#"
+            onClick={(e) => {
+              e.preventDefault();
+              setMode(mode === "login" ? "register" : "login");
+            }}
+          >
             {mode === "login" ? "Register" : "Sign In"}
           </a>
         </p>
@@ -145,11 +189,32 @@ function App() {
   const canMod = isOwner || session.role === "mod";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "96vh", fontFamily: "sans-serif", padding: 8, position: "relative" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #ddd", paddingBottom: 6 }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "96vh",
+        fontFamily: "sans-serif",
+        padding: 8,
+        position: "relative",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          borderBottom: "1px solid #ddd",
+          paddingBottom: 6,
+          flexWrap: "wrap",
+          gap: 6,
+        }}
+      >
         <div>
           <strong>{session.username}</strong>{" "}
-          <span style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: "#eee" }}>
+          <span
+            style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: "#eee" }}
+          >
             {session.role.toUpperCase()}
           </span>
         </div>
@@ -159,21 +224,46 @@ function App() {
               Panel
             </button>
           )}
+          <button onClick={handleChangeOwnPass}>Password</button>
           <button onClick={logout}>Log out</button>
         </div>
       </div>
 
       {/* Private Owner/Mod Overlay Panel */}
       {panelOpen && canMod && (
-        <div style={{ position: "absolute", inset: 0, background: "#fff", zIndex: 20, padding: 12, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #ddd", paddingBottom: 8 }}>
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: "#fff",
+            zIndex: 20,
+            padding: 12,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              borderBottom: "1px solid #ddd",
+              paddingBottom: 8,
+            }}
+          >
             <strong>{isOwner ? "Owner Control Panel" : "Moderator Panel"}</strong>
             <button onClick={() => setPanelOpen(false)}>Close ✕</button>
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             {isOwner && (
-              <button onClick={() => socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))}>
+              <button
+                onClick={() =>
+                  socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))
+                }
+              >
                 Whitelist: {whitelist ? "ON" : "OFF"}
               </button>
             )}
@@ -211,12 +301,30 @@ function App() {
             <strong>Registered & Whitelisted Users ({adminUsers.length})</strong>
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
               {adminUsers.map((u) => (
-                <div key={u.username} style={{ border: "1px solid #e5e7eb", borderRadius: 6, padding: 8, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                <div
+                  key={u.username}
+                  style={{
+                    border: "1px solid #e5e7eb",
+                    borderRadius: 6,
+                    padding: 8,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 6,
+                  }}
+                >
                   <div>
                     <strong>{u.username}</strong>{" "}
                     <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
-                    {u.banned && <span style={{ fontSize: 11, color: "crimson", marginLeft: 6 }}>[BANNED]</span>}
-                    {u.whitelisted && <span style={{ fontSize: 11, color: "green", marginLeft: 6 }}>[WL]</span>}
+                    {u.banned && (
+                      <span style={{ fontSize: 11, color: "crimson", marginLeft: 6 }}>
+                        [BANNED]
+                      </span>
+                    )}
+                    {u.whitelisted && (
+                      <span style={{ fontSize: 11, color: "green", marginLeft: 6 }}>[WL]</span>
+                    )}
                   </div>
                   {u.role !== "owner" && (
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
@@ -230,8 +338,11 @@ function App() {
                           </button>
                           <button
                             onClick={() => {
-                              const np = prompt(`Enter new password for ${u.username} (min 4 chars):`);
-                              if (np && np.length >= 4) runAdminAction("reset_pass", u.username, { newPass: np });
+                              const np = prompt(
+                                `Enter new password for ${u.username} (min 4 chars):`
+                              );
+                              if (np && np.length >= 4)
+                                runAdminAction("reset_pass", u.username, { newPass: np });
                             }}
                           >
                             Reset Pass
@@ -244,7 +355,8 @@ function App() {
                       {isOwner && (
                         <button
                           onClick={() => {
-                            if (confirm(`Delete account ${u.username}?`)) runAdminAction("delete_user", u.username);
+                            if (confirm(`Delete account ${u.username}?`))
+                              runAdminAction("delete_user", u.username);
                           }}
                           style={{ color: "crimson" }}
                         >
@@ -262,10 +374,20 @@ function App() {
 
       <div style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
         {messages.map((m) => (
-          <div key={m.id} style={{ marginBottom: 8, display: "flex", justifyContent: "space-between" }}>
+          <div
+            key={m.id}
+            style={{ marginBottom: 8, display: "flex", justifyContent: "space-between" }}
+          >
             <div>
               {m.role !== "member" && (
-                <span style={{ fontSize: 10, fontWeight: "bold", color: m.role === "owner" ? "#b45309" : "#1d4ed8", marginRight: 5 }}>
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "bold",
+                    color: m.role === "owner" ? "#b45309" : "#1d4ed8",
+                    marginRight: 5,
+                  }}
+                >
                   [{m.role.toUpperCase()}]
                 </span>
               )}
@@ -273,8 +395,15 @@ function App() {
             </div>
             {canMod && (
               <button
-                onClick={() => socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))}
-                style={{ border: "none", background: "transparent", color: "#999", cursor: "pointer" }}
+                onClick={() =>
+                  socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))
+                }
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "#999",
+                  cursor: "pointer",
+                }}
                 title="Delete message"
               >
                 ×
