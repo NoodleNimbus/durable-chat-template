@@ -295,6 +295,60 @@ export class Chat extends Server {
             target
           );
         }
+      } else if (action === "rename_user" && user.role === "owner" && targetUser) {
+        const cleanNew = String(data.newName || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+        if (cleanNew.length < 2 || cleanNew.length > 20) {
+          connection.send(
+            JSON.stringify({ type: "error", message: "New username must be 2-20 letters/numbers." })
+          );
+          return;
+        }
+        const collision = this.getUser(cleanNew);
+        if (collision && collision.username.toLowerCase() !== targetUser.username.toLowerCase()) {
+          connection.send(
+            JSON.stringify({ type: "error", message: "That username is already taken." })
+          );
+          return;
+        }
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET username = ? WHERE lower(username) = lower(?)`,
+          cleanNew,
+          targetUser.username
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE whitelist SET username = ? WHERE lower(username) = lower(?)`,
+          cleanNew,
+          targetUser.username
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE messages SET user = ? WHERE lower(user) = lower(?)`,
+          cleanNew,
+          targetUser.username
+        );
+
+        // Refresh chat history for everyone so past messages reflect the new name
+        const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+        const history = this.ctx.storage.sql
+          .exec(
+            `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
+            fiveDaysAgo
+          )
+          .toArray()
+          .reverse();
+        this.broadcast(
+          JSON.stringify({ type: "init", messages: history, whitelist: this.getWhitelistEnabled() })
+        );
+
+        // If the owner renamed themselves, keep their session active
+        if (targetUser.username.toLowerCase() === user.username.toLowerCase()) {
+          connection.send(
+            JSON.stringify({
+              type: "self_renamed",
+              username: cleanNew,
+              token: `${cleanNew}:${user.password_hash}`,
+            })
+          );
+        }
       } else if (
         action === "delete_user" &&
         user.role === "owner" &&
