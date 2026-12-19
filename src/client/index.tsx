@@ -18,6 +18,13 @@ interface Session {
   token: string;
 }
 
+interface AdminUser {
+  username: string;
+  role: Role;
+  banned: boolean;
+  whitelisted: boolean;
+}
+
 function App() {
   const [session, setSession] = useState<Session | null>(() => {
     try {
@@ -34,6 +41,11 @@ function App() {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
   const [whitelist, setWhitelist] = useState(false);
+
+  // Private Admin/Mod Panel state
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [wlInput, setWlInput] = useState("");
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const socket = usePartySocket({
@@ -50,6 +62,9 @@ function App() {
         setMessages((prev) => prev.filter((m) => m.id !== data.id));
       } else if (data.type === "whitelist") {
         setWhitelist(!!data.enabled);
+      } else if (data.type === "admin_data") {
+        setAdminUsers(data.users || []);
+        setWhitelist(!!data.whitelist);
       } else if (data.type === "error") {
         alert(data.message);
       }
@@ -87,8 +102,20 @@ function App() {
     setInput("");
   }
 
+  function openPanel() {
+    if (!session) return;
+    setPanelOpen(true);
+    socket.send(JSON.stringify({ type: "get_admin_data", token: session.token }));
+  }
+
+  function runAdminAction(action: string, target?: string, extra?: Record<string, string>) {
+    if (!session) return;
+    socket.send(JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra }));
+  }
+
   function logout() {
     setSession(null);
+    setPanelOpen(false);
     try {
       localStorage.removeItem("cf_chat_session");
     } catch {}
@@ -114,10 +141,11 @@ function App() {
     );
   }
 
-  const canMod = session.role === "owner" || session.role === "mod";
+  const isOwner = session.role === "owner";
+  const canMod = isOwner || session.role === "mod";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "96vh", fontFamily: "sans-serif", padding: 8 }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "96vh", fontFamily: "sans-serif", padding: 8, position: "relative" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #ddd", paddingBottom: 6 }}>
         <div>
           <strong>{session.username}</strong>{" "}
@@ -126,14 +154,111 @@ function App() {
           </span>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
-          {session.role === "owner" && (
-            <button onClick={() => socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))}>
-              Whitelist: {whitelist ? "ON" : "OFF"}
+          {canMod && (
+            <button onClick={openPanel} style={{ fontWeight: "bold" }}>
+              Panel
             </button>
           )}
           <button onClick={logout}>Log out</button>
         </div>
       </div>
+
+      {/* Private Owner/Mod Overlay Panel */}
+      {panelOpen && canMod && (
+        <div style={{ position: "absolute", inset: 0, background: "#fff", zIndex: 20, padding: 12, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #ddd", paddingBottom: 8 }}>
+            <strong>{isOwner ? "Owner Control Panel" : "Moderator Panel"}</strong>
+            <button onClick={() => setPanelOpen(false)}>Close ✕</button>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {isOwner && (
+              <button onClick={() => socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))}>
+                Whitelist: {whitelist ? "ON" : "OFF"}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                if (confirm("Clear all chat messages for everyone?")) runAdminAction("clear_chat");
+              }}
+              style={{ color: "crimson" }}
+            >
+              Clear All Chat
+            </button>
+          </div>
+
+          {isOwner && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!wlInput.trim()) return;
+                runAdminAction("toggle_wl", wlInput.trim());
+                setWlInput("");
+              }}
+              style={{ display: "flex", gap: 6 }}
+            >
+              <input
+                placeholder="Pre-whitelist a username..."
+                value={wlInput}
+                onChange={(e) => setWlInput(e.target.value)}
+                style={{ flex: 1, padding: 4 }}
+              />
+              <button type="submit">Add to Whitelist</button>
+            </form>
+          )}
+
+          <div style={{ fontSize: 13 }}>
+            <strong>Registered & Whitelisted Users ({adminUsers.length})</strong>
+            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+              {adminUsers.map((u) => (
+                <div key={u.username} style={{ border: "1px solid #e5e7eb", borderRadius: 6, padding: 8, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <div>
+                    <strong>{u.username}</strong>{" "}
+                    <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
+                    {u.banned && <span style={{ fontSize: 11, color: "crimson", marginLeft: 6 }}>[BANNED]</span>}
+                    {u.whitelisted && <span style={{ fontSize: 11, color: "green", marginLeft: 6 }}>[WL]</span>}
+                  </div>
+                  {u.role !== "owner" && (
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {isOwner && (
+                        <>
+                          <button onClick={() => runAdminAction("toggle_wl", u.username)}>
+                            {u.whitelisted ? "Un-WL" : "WL"}
+                          </button>
+                          <button onClick={() => runAdminAction("toggle_mod", u.username)}>
+                            {u.role === "mod" ? "Unmod" : "Make Mod"}
+                          </button>
+                          <button
+                            onClick={() => {
+                              const np = prompt(`Enter new password for ${u.username} (min 4 chars):`);
+                              if (np && np.length >= 4) runAdminAction("reset_pass", u.username, { newPass: np });
+                            }}
+                          >
+                            Reset Pass
+                          </button>
+                        </>
+                      )}
+                      <button onClick={() => runAdminAction("toggle_ban", u.username)}>
+                        {u.banned ? "Unban" : "Ban"}
+                      </button>
+                      {isOwner && (
+                        <button
+                          onClick={() => {
+                            if (confirm(`Delete account ${u.username}?`)) runAdminAction("delete_user", u.username);
+                          }}
+                          style={{ color: "crimson" }}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <div style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
         {messages.map((m) => (
@@ -163,7 +288,7 @@ function App() {
       <form onSubmit={sendChat} style={{ display: "flex", gap: 6 }}>
         <input
           style={{ flex: 1, padding: 8 }}
-          placeholder={session.role === "owner" ? "Message or /mod, /ban, /wl <user>..." : "Type a message..."}
+          placeholder="Type a message..."
           value={input}
           onChange={(e) => setInput(e.target.value)}
         />
