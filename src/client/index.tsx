@@ -25,6 +25,17 @@ interface AdminUser {
   whitelisted: boolean;
 }
 
+function formatTime(ts: number) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const isToday = d.toDateString() === new Date().toDateString();
+  return isToday
+    ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" }) +
+        ", " +
+        d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 function App() {
   const [session, setSession] = useState<Session | null>(() => {
     try {
@@ -391,7 +402,11 @@ function App() {
                   [{m.role.toUpperCase()}]
                 </span>
               )}
-              <strong>{m.user}:</strong> <span>{m.text}</span>
+              <strong>{m.user}</strong>{" "}
+              <span style={{ fontSize: 11, color: "#888", marginRight: 6 }}>
+                {formatTime(m.ts)}
+              </span>
+              <span>{m.text}</span>
             </div>
             {canMod && (
               <button
