@@ -176,6 +176,23 @@ export class Chat extends Server {
       data = JSON.parse(raw);
     } catch {
       return;
+      if (data.type === "change_own_pass") {
+  const oldPass = String(data.oldPass || "");
+  const newPass = String(data.newPass || "");
+  if (newPass.length < 4) {
+    connection.send(JSON.stringify({ type: "error", message: "New password must be 4+ characters." }));
+    return;
+  }
+  const oldHash = await hashPass(oldPass);
+  if (oldHash !== user.password_hash) {
+    connection.send(JSON.stringify({ type: "error", message: "Current password is incorrect." }));
+    return;
+  }
+  const newHash = await hashPass(newPass);
+  this.ctx.storage.sql.exec(`UPDATE users SET password_hash = ? WHERE username = ?`, newHash, user.username);
+  connection.send(JSON.stringify({ type: "pass_changed", token: `${user.username}:${newHash}` }));
+}
+
     }
 
     const [rawUser, rawHash] = String(data.token || "").split(":");
