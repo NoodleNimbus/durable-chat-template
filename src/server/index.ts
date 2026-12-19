@@ -68,6 +68,32 @@ export class Chat extends Server {
     return rows[0] ?? null;
   }
 
+  private sendAdminData(connection: Connection) {
+    const users = this.ctx.storage.sql
+      .exec(`SELECT username, role, banned FROM users ORDER BY rowid ASC`)
+      .toArray() as { username: string; role: Role; banned: number }[];
+    const wlRows = this.ctx.storage.sql
+      .exec(`SELECT username FROM whitelist`)
+      .toArray() as { username: string }[];
+    const wlSet = new Set(wlRows.map((r) => r.username.toLowerCase()));
+
+    const list = users.map((u) => ({
+      username: u.username,
+      role: u.role,
+      banned: !!u.banned,
+      whitelisted: wlSet.has(u.username.toLowerCase()),
+    }));
+
+    // Also include whitelisted usernames that haven't registered yet
+    for (const r of wlRows) {
+      if (!users.some((u) => u.username.toLowerCase() === r.username.toLowerCase())) {
+        list.push({ username: r.username, role: "member", banned: false, whitelisted: true });
+      }
+    }
+
+    connection.send(JSON.stringify({ type: "admin_data", users: list, whitelist: this.getWhitelistEnabled() }));
+  }
+
   async onRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname.endsWith("/auth")) {
@@ -143,7 +169,7 @@ export class Chat extends Server {
     );
   }
 
-  onMessage(connection: Connection, raw: WSMessage) {
+  async onMessage(connection: Connection, raw: WSMessage) {
     if (typeof raw !== "string") return;
     let data: any;
     try {
@@ -173,46 +199,6 @@ export class Chat extends Server {
       const text = String(data.text || "").trim().slice(0, 500);
       if (!text) return;
 
-      // Admin/Mod slash commands
-      if (text.startsWith("/")) {
-        const [cmd, targetRaw] = text.split(/\s+/);
-        const target = (targetRaw || "").trim();
-
-        if (cmd === "/mod" && user.role === "owner" && target) {
-          this.ctx.storage.sql.exec(`UPDATE users SET role = 'mod' WHERE lower(username) = lower(?)`, target);
-          this.broadcastSystem(`${target} is now a Moderator.`);
-          return;
-        }
-        if (cmd === "/unmod" && user.role === "owner" && target) {
-          this.ctx.storage.sql.exec(`UPDATE users SET role = 'member' WHERE lower(username) = lower(?) AND role = 'mod'`, target);
-          this.broadcastSystem(`${target} is no longer a Moderator.`);
-          return;
-        }
-        if (cmd === "/ban" && (user.role === "owner" || user.role === "mod") && target) {
-          const targetUser = this.getUser(target);
-          if (targetUser && targetUser.role !== "owner") {
-            this.ctx.storage.sql.exec(`UPDATE users SET banned = 1 WHERE lower(username) = lower(?)`, target);
-            this.broadcastSystem(`${targetUser.username} was banned by ${user.username}.`);
-          }
-          return;
-        }
-        if (cmd === "/unban" && (user.role === "owner" || user.role === "mod") && target) {
-          this.ctx.storage.sql.exec(`UPDATE users SET banned = 0 WHERE lower(username) = lower(?)`, target);
-          this.broadcastSystem(`${target} was unbanned.`);
-          return;
-        }
-        if (cmd === "/wl" && user.role === "owner" && target) {
-          this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
-          this.broadcastSystem(`Added ${target} to the whitelist.`);
-          return;
-        }
-        if (cmd === "/unwl" && user.role === "owner" && target) {
-          this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
-          this.broadcastSystem(`Removed ${target} from the whitelist.`);
-          return;
-        }
-      }
-
       const msg: ChatMsg = {
         id: crypto.randomUUID(),
         user: user.username,
@@ -228,9 +214,9 @@ export class Chat extends Server {
         msg.text,
         msg.ts
       );
-      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, sevenDaysAgo);
-
+      this.ctx.storage.sql.exec(
+        `DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY ts DESC LIMIT 100)`
+      );
       this.broadcast(JSON.stringify({ type: "add", message: msg }));
     }
 
@@ -243,16 +229,51 @@ this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, sevenDaysAgo);
       const next = this.getWhitelistEnabled() ? "0" : "1";
       this.ctx.storage.sql.exec(`UPDATE config SET value = ? WHERE key = 'whitelist_enabled'`, next);
       this.broadcast(JSON.stringify({ type: "whitelist", enabled: next === "1" }));
+      this.sendAdminData(connection);
     }
-  }
 
-  private broadcastSystem(text: string) {
-    this.broadcast(
-      JSON.stringify({
-        type: "add",
-        message: { id: crypto.randomUUID(), user: "SYSTEM", role: "owner", text, ts: Date.now() },
-      })
-    );
+    // Private Admin/Mod Panel Actions (never broadcast to chat)
+    if (data.type === "get_admin_data" && (user.role === "owner" || user.role === "mod")) {
+      this.sendAdminData(connection);
+    }
+
+    if (data.type === "admin_action" && (user.role === "owner" || user.role === "mod")) {
+      const target = String(data.target || "").trim();
+      const action = String(data.action || "");
+      const targetUser = this.getUser(target);
+
+      if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
+        const nextRole = targetUser.role === "mod" ? "member" : "mod";
+        this.ctx.storage.sql.exec(`UPDATE users SET role = ? WHERE lower(username) = lower(?)`, nextRole, target);
+      } else if (action === "toggle_ban" && targetUser && targetUser.role !== "owner") {
+        if (user.role === "mod" && targetUser.role === "mod") return;
+        const nextBan = targetUser.banned ? 0 : 1;
+        this.ctx.storage.sql.exec(`UPDATE users SET banned = ? WHERE lower(username) = lower(?)`, nextBan, target);
+      } else if (action === "toggle_wl" && user.role === "owner" && target) {
+        const exists = this.ctx.storage.sql
+          .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, target)
+          .toArray();
+        if (exists.length > 0) {
+          this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
+        } else {
+          this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
+        }
+      } else if (action === "reset_pass" && user.role === "owner" && targetUser) {
+        const newPass = String(data.newPass || "");
+        if (newPass.length >= 4) {
+          const newHash = await hashPass(newPass);
+          this.ctx.storage.sql.exec(`UPDATE users SET password_hash = ? WHERE lower(username) = lower(?)`, newHash, target);
+        }
+      } else if (action === "delete_user" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
+        this.ctx.storage.sql.exec(`DELETE FROM users WHERE lower(username) = lower(?)`, target);
+        this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
+      } else if (action === "clear_chat" && (user.role === "owner" || user.role === "mod")) {
+        this.ctx.storage.sql.exec(`DELETE FROM messages`);
+        this.broadcast(JSON.stringify({ type: "init", messages: [], whitelist: this.getWhitelistEnabled() }));
+      }
+
+      this.sendAdminData(connection);
+    }
   }
 }
 
