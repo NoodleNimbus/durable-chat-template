@@ -228,6 +228,9 @@ export class Chat extends Server {
         msg.text,
         msg.ts
       );
+      const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, sevenDaysAgo);
+
       this.broadcast(JSON.stringify({ type: "add", message: msg }));
     }
 
