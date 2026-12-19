@@ -1,13 +1,8 @@
-import { type Connection, Server, type WSMessage, routePartykitRequest } from "partyserver";
+import React, { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import usePartySocket from "partysocket/react";
 
 type Role = "owner" | "mod" | "member";
-
-interface UserRow {
-  username: string;
-  password_hash: string;
-  role: Role;
-  banned: number;
-}
 
 interface ChatMsg {
   id: string;
@@ -17,387 +12,468 @@ interface ChatMsg {
   ts: number;
 }
 
-async function hashPass(password: string): Promise<string> {
-  const data = new TextEncoder().encode(password + "cf-chat-salt-v1");
-  const buf = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(buf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+interface Session {
+  username: string;
+  role: Role;
+  token: string;
 }
 
-export class Chat extends Server {
-  static options = { hibernate: true };
+interface AdminUser {
+  username: string;
+  role: Role;
+  banned: boolean;
+  whitelisted: boolean;
+}
 
-  onStart() {
-    this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        user TEXT,
-        role TEXT,
-        text TEXT,
-        ts INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS users (
-        username TEXT PRIMARY KEY,
-        password_hash TEXT,
-        role TEXT,
-        banned INTEGER DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS config (
-        key TEXT PRIMARY KEY,
-        value TEXT
-      );
-      CREATE TABLE IF NOT EXISTS whitelist (
-        username TEXT PRIMARY KEY
-      );
-    `);
-    this.ctx.storage.sql.exec(
-      `INSERT OR IGNORE INTO config (key, value) VALUES ('whitelist_enabled', '0')`
-    );
-  }
+function formatTime(ts: number) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const isToday = d.toDateString() === new Date().toDateString();
+  return isToday
+    ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" }) +
+        ", " +
+        d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
 
-  private getWhitelistEnabled(): boolean {
-    const row = this.ctx.storage.sql
-      .exec(`SELECT value FROM config WHERE key = 'whitelist_enabled'`)
-      .one() as { value: string } | null;
-    return row?.value === "1";
-  }
-
-  private getUser(username: string): UserRow | null {
-    const rows = this.ctx.storage.sql
-      .exec(
-        `SELECT username, password_hash, role, banned FROM users WHERE lower(username) = lower(?)`,
-        username
-      )
-      .toArray() as unknown as UserRow[];
-    return rows[0] ?? null;
-  }
-
-  private sendAdminData(connection: Connection) {
-    const users = this.ctx.storage.sql
-      .exec(`SELECT username, role, banned FROM users ORDER BY rowid ASC`)
-      .toArray() as { username: string; role: Role; banned: number }[];
-    const wlRows = this.ctx.storage.sql
-      .exec(`SELECT username FROM whitelist`)
-      .toArray() as { username: string }[];
-    const wlSet = new Set(wlRows.map((r) => r.username.toLowerCase()));
-
-    const list = users.map((u) => ({
-      username: u.username,
-      role: u.role,
-      banned: !!u.banned,
-      whitelisted: wlSet.has(u.username.toLowerCase()),
-    }));
-
-    for (const r of wlRows) {
-      if (!users.some((u) => u.username.toLowerCase() === r.username.toLowerCase())) {
-        list.push({ username: r.username, role: "member", banned: false, whitelisted: true });
-      }
-    }
-
-    connection.send(
-      JSON.stringify({ type: "admin_data", users: list, whitelist: this.getWhitelistEnabled() })
-    );
-  }
-
-  async onRequest(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname.endsWith("/auth")) {
-      const { mode, username, password } = (await request.json()) as {
-        mode: "login" | "register";
-        username: string;
-        password: string;
-      };
-      const cleanName = (username || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
-      if (cleanName.length < 2 || cleanName.length > 20 || !password || password.length < 4) {
-        return Response.json(
-          { error: "Username must be 2-20 chars (letters/numbers) and password 4+ chars." },
-          { status: 400 }
-        );
-      }
-
-      const existing = this.getUser(cleanName);
-      const pwHash = await hashPass(password);
-      const userCount = (
-        this.ctx.storage.sql.exec(`SELECT COUNT(*) as c FROM users`).one() as { c: number }
-      ).c;
-
-      if (mode === "register") {
-        if (existing) return Response.json({ error: "Username already taken." }, { status: 400 });
-        if (userCount > 0 && this.getWhitelistEnabled()) {
-          const allowed = this.ctx.storage.sql
-            .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, cleanName)
-            .toArray();
-          if (allowed.length === 0) {
-            return Response.json(
-              { error: "Whitelist is ON. Ask the owner or a mod to whitelist your username first." },
-              { status: 403 }
-            );
-          }
-        }
-        const role: Role = userCount === 0 ? "owner" : "member";
-        this.ctx.storage.sql.exec(
-          `INSERT INTO users (username, password_hash, role, banned) VALUES (?, ?, ?, 0)`,
-          cleanName,
-          pwHash,
-          role
-        );
-        return Response.json({ ok: true, username: cleanName, role, token: `${cleanName}:${pwHash}` });
-      }
-
-      if (!existing || existing.password_hash !== pwHash) {
-        return Response.json({ error: "Invalid username or password." }, { status: 401 });
-      }
-      if (existing.banned) {
-        return Response.json({ error: "You are banned from this chat." }, { status: 403 });
-      }
-      if (existing.role === "member" && this.getWhitelistEnabled()) {
-        const allowed = this.ctx.storage.sql
-          .exec(
-            `SELECT username FROM whitelist WHERE lower(username) = lower(?)`,
-            existing.username
-          )
-          .toArray();
-        if (allowed.length === 0) {
-          return Response.json({ error: "Whitelist is currently ON." }, { status: 403 });
-        }
-      }
-      return Response.json({
-        ok: true,
-        username: existing.username,
-        role: existing.role,
-        token: `${existing.username}:${pwHash}`,
-      });
-    }
-    return new Response("Not found", { status: 404 });
-  }
-
-  onConnect(connection: Connection) {
-    const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-    const history = this.ctx.storage.sql
-      .exec(
-        `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
-        fiveDaysAgo
-      )
-      .toArray()
-      .reverse();
-    connection.send(
-      JSON.stringify({
-        type: "init",
-        messages: history,
-        whitelist: this.getWhitelistEnabled(),
-      })
-    );
-  }
-
-  async onMessage(connection: Connection, raw: WSMessage) {
-    if (typeof raw !== "string") return;
-    let data: any;
+function App() {
+  const [session, setSession] = useState<Session | null>(() => {
     try {
-      data = JSON.parse(raw);
+      const saved = localStorage.getItem("cf_chat_session");
+      return saved ? JSON.parse(saved) : null;
     } catch {
+      return null;
+    }
+  });
+  const [mode, setMode] = useState<"login" | "register">("login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [input, setInput] = useState("");
+  const [whitelist, setWhitelist] = useState(false);
+
+  // Private Admin/Mod Panel state
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [wlInput, setWlInput] = useState("");
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const socket = usePartySocket({
+    party: "chat",
+    room: "main",
+    onMessage(evt) {
+      const data = JSON.parse(evt.data);
+      if (data.type === "init") {
+        setMessages(data.messages || []);
+        setWhitelist(!!data.whitelist);
+      } else if (data.type === "add") {
+        setMessages((prev) => [...prev, data.message]);
+      } else if (data.type === "delete") {
+        setMessages((prev) => prev.filter((m) => m.id !== data.id));
+      } else if (data.type === "whitelist") {
+        setWhitelist(!!data.enabled);
+      } else if (data.type === "admin_data") {
+        setAdminUsers(data.users || []);
+        setWhitelist(!!data.whitelist);
+      } else if (data.type === "pass_changed") {
+        setSession((prev) => {
+          if (!prev) return null;
+          const updated = { ...prev, token: data.token };
+          try {
+            localStorage.setItem("cf_chat_session", JSON.stringify(updated));
+          } catch {}
+          return updated;
+        });
+        alert("Password updated!");
+      } else if (data.type === "self_renamed") {
+        setSession((prev) => {
+          if (!prev) return null;
+          const updated = { ...prev, username: data.username, token: data.token };
+          try {
+            localStorage.setItem("cf_chat_session", JSON.stringify(updated));
+          } catch {}
+          return updated;
+        });
+      } else if (data.type === "error") {
+        alert(data.message);
+      }
+    },
+  });
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    const res = await fetch("/parties/chat/main/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setAuthError(data.error || "Login failed.");
       return;
     }
-
-    const [rawUser, rawHash] = String(data.token || "").split(":");
-    const user = rawUser ? this.getUser(rawUser) : null;
-    if (!user || user.password_hash !== rawHash || user.banned) {
-      connection.send(
-        JSON.stringify({ type: "error", message: "Authentication failed or banned." })
-      );
-      return;
-    }
-
-    if (user.role === "member" && this.getWhitelistEnabled()) {
-      const allowed = this.ctx.storage.sql
-        .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, user.username)
-        .toArray();
-      if (allowed.length === 0) {
-        connection.send(JSON.stringify({ type: "error", message: "Whitelist is ON." }));
-        return;
-      }
-    }
-
-    if (data.type === "chat") {
-      const text = String(data.text || "").trim().slice(0, 500);
-      if (!text) return;
-
-      const msg: ChatMsg = {
-        id: crypto.randomUUID(),
-        user: user.username,
-        role: user.role,
-        text,
-        ts: Date.now(),
-      };
-      this.ctx.storage.sql.exec(
-        `INSERT INTO messages (id, user, role, text, ts) VALUES (?, ?, ?, ?, ?)`,
-        msg.id,
-        msg.user,
-        msg.role,
-        msg.text,
-        msg.ts
-      );
-      const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-      this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
-      this.broadcast(JSON.stringify({ type: "add", message: msg }));
-    }
-
-    if (data.type === "delete" && (user.role === "owner" || user.role === "mod")) {
-      this.ctx.storage.sql.exec(`DELETE FROM messages WHERE id = ?`, String(data.id));
-      this.broadcast(JSON.stringify({ type: "delete", id: data.id }));
-    }
-
-    if (data.type === "toggle_whitelist" && user.role === "owner") {
-      const next = this.getWhitelistEnabled() ? "0" : "1";
-      this.ctx.storage.sql.exec(
-        `UPDATE config SET value = ? WHERE key = 'whitelist_enabled'`,
-        next
-      );
-      this.broadcast(JSON.stringify({ type: "whitelist", enabled: next === "1" }));
-      this.sendAdminData(connection);
-    }
-
-    if (data.type === "get_admin_data" && (user.role === "owner" || user.role === "mod")) {
-      this.sendAdminData(connection);
-    }
-
-    if (data.type === "admin_action" && (user.role === "owner" || user.role === "mod")) {
-      const target = String(data.target || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
-      const action = String(data.action || "");
-      const targetUser = this.getUser(target);
-
-      if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
-        const nextRole = targetUser.role === "mod" ? "member" : "mod";
-        this.ctx.storage.sql.exec(
-          `UPDATE users SET role = ? WHERE lower(username) = lower(?)`,
-          nextRole,
-          target
-        );
-      } else if (action === "toggle_ban" && targetUser && targetUser.role !== "owner") {
-        if (user.role === "mod" && targetUser.role === "mod") return;
-        const nextBan = targetUser.banned ? 0 : 1;
-        this.ctx.storage.sql.exec(
-          `UPDATE users SET banned = ? WHERE lower(username) = lower(?)`,
-          nextBan,
-          target
-        );
-      } else if (action === "add_wl" && (user.role === "owner" || user.role === "mod") && target.length >= 2) {
-        this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
-      } else if (action === "remove_wl" && user.role === "owner" && target) {
-        this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
-      } else if (action === "reset_pass" && user.role === "owner" && targetUser) {
-        const newPass = String(data.newPass || "");
-        if (newPass.length >= 4) {
-          const newHash = await hashPass(newPass);
-          this.ctx.storage.sql.exec(
-            `UPDATE users SET password_hash = ? WHERE lower(username) = lower(?)`,
-            newHash,
-            target
-          );
-        }
-      } else if (action === "rename_user" && user.role === "owner" && targetUser) {
-        const cleanNew = String(data.newName || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
-        if (cleanNew.length < 2 || cleanNew.length > 20) {
-          connection.send(
-            JSON.stringify({ type: "error", message: "New username must be 2-20 letters/numbers." })
-          );
-          return;
-        }
-        const collision = this.getUser(cleanNew);
-        if (collision && collision.username.toLowerCase() !== targetUser.username.toLowerCase()) {
-          connection.send(
-            JSON.stringify({ type: "error", message: "That username is already taken." })
-          );
-          return;
-        }
-        this.ctx.storage.sql.exec(
-          `UPDATE users SET username = ? WHERE lower(username) = lower(?)`,
-          cleanNew,
-          targetUser.username
-        );
-        this.ctx.storage.sql.exec(
-          `UPDATE whitelist SET username = ? WHERE lower(username) = lower(?)`,
-          cleanNew,
-          targetUser.username
-        );
-        this.ctx.storage.sql.exec(
-          `UPDATE messages SET user = ? WHERE lower(user) = lower(?)`,
-          cleanNew,
-          targetUser.username
-        );
-
-        // Refresh chat history for everyone so past messages reflect the new name
-        const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-        const history = this.ctx.storage.sql
-          .exec(
-            `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
-            fiveDaysAgo
-          )
-          .toArray()
-          .reverse();
-        this.broadcast(
-          JSON.stringify({ type: "init", messages: history, whitelist: this.getWhitelistEnabled() })
-        );
-
-        // If the owner renamed themselves, keep their session active
-        if (targetUser.username.toLowerCase() === user.username.toLowerCase()) {
-          connection.send(
-            JSON.stringify({
-              type: "self_renamed",
-              username: cleanNew,
-              token: `${cleanNew}:${user.password_hash}`,
-            })
-          );
-        }
-      } else if (
-        action === "delete_user" &&
-        user.role === "owner" &&
-        targetUser &&
-        targetUser.role !== "owner"
-      ) {
-        this.ctx.storage.sql.exec(`DELETE FROM users WHERE lower(username) = lower(?)`, target);
-        this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
-      } else if (action === "clear_chat" && (user.role === "owner" || user.role === "mod")) {
-        this.ctx.storage.sql.exec(`DELETE FROM messages`);
-        this.broadcast(
-          JSON.stringify({ type: "init", messages: [], whitelist: this.getWhitelistEnabled() })
-        );
-      }
-
-      this.sendAdminData(connection);
-    }
-
-    if (data.type === "change_own_pass") {
-      const oldPass = String(data.oldPass || "");
-      const newPass = String(data.newPass || "");
-      if (newPass.length < 4) {
-        connection.send(
-          JSON.stringify({ type: "error", message: "New password must be 4+ characters." })
-        );
-        return;
-      }
-      const oldHash = await hashPass(oldPass);
-      if (oldHash !== user.password_hash) {
-        connection.send(
-          JSON.stringify({ type: "error", message: "Current password is incorrect." })
-        );
-        return;
-      }
-      const newHash = await hashPass(newPass);
-      this.ctx.storage.sql.exec(
-        `UPDATE users SET password_hash = ? WHERE username = ?`,
-        newHash,
-        user.username
-      );
-      connection.send(
-        JSON.stringify({ type: "pass_changed", token: `${user.username}:${newHash}` })
-      );
-    }
+    const nextSession = { username: data.username, role: data.role, token: data.token };
+    setSession(nextSession);
+    try {
+      localStorage.setItem("cf_chat_session", JSON.stringify(nextSession));
+    } catch {}
   }
+
+  function sendChat(e: React.FormEvent) {
+    e.preventDefault();
+    if (!input.trim() || !session) return;
+    socket.send(JSON.stringify({ type: "chat", token: session.token, text: input }));
+    setInput("");
+  }
+
+  function openPanel() {
+    if (!session) return;
+    setPanelOpen(true);
+    socket.send(JSON.stringify({ type: "get_admin_data", token: session.token }));
+  }
+
+  function runAdminAction(action: string, target?: string, extra?: Record<string, string>) {
+    if (!session) return;
+    socket.send(
+      JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra })
+    );
+  }
+
+  function handleChangeOwnPass() {
+    if (!session) return;
+    const oldPass = prompt("Enter your CURRENT password:");
+    if (!oldPass) return;
+    const newPass = prompt("Enter your NEW password (min 4 chars):");
+    if (!newPass) return;
+    if (newPass.length < 4) {
+      alert("New password must be at least 4 characters.");
+      return;
+    }
+    socket.send(
+      JSON.stringify({ type: "change_own_pass", token: session.token, oldPass, newPass })
+    );
+  }
+
+  function logout() {
+    setSession(null);
+    setPanelOpen(false);
+    try {
+      localStorage.removeItem("cf_chat_session");
+    } catch {}
+  }
+
+  if (!session) {
+    return (
+      <div style={{ maxWidth: 360, margin: "40px auto", fontFamily: "sans-serif", padding: 16 }}>
+        <h3>{mode === "login" ? "Sign In to Chat" : "Create Chat Account"}</h3>
+        <form onSubmit={handleAuth} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <input
+            placeholder="Username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+          <input
+            type="password"
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
+          {authError && <div style={{ color: "crimson", fontSize: 13 }}>{authError}</div>}
+          <button type="submit">{mode === "login" ? "Sign In" : "Register"}</button>
+        </form>
+        <p style={{ fontSize: 13, marginTop: 12 }}>
+          {mode === "login" ? "Need an account? " : "Already have an account? "}
+          <a
+            href="#"
+            onClick={(e) => {
+              e.preventDefault();
+              setMode(mode === "login" ? "register" : "login");
+            }}
+          >
+            {mode === "login" ? "Register" : "Sign In"}
+          </a>
+        </p>
+      </div>
+    );
+  }
+
+  const isOwner = session.role === "owner";
+  const canMod = isOwner || session.role === "mod";
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "96vh",
+        fontFamily: "sans-serif",
+        padding: 8,
+        position: "relative",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          borderBottom: "1px solid #ddd",
+          paddingBottom: 6,
+          flexWrap: "wrap",
+          gap: 6,
+        }}
+      >
+        <div>
+          <strong>{session.username}</strong>{" "}
+          <span
+            style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: "#eee" }}
+          >
+            {session.role.toUpperCase()}
+          </span>
+        </div>
+        <div style={{ display: "flex", gap: 6 }}>
+          {canMod && (
+            <button onClick={openPanel} style={{ fontWeight: "bold" }}>
+              Panel
+            </button>
+          )}
+          <button onClick={handleChangeOwnPass}>Password</button>
+          <button onClick={logout}>Log out</button>
+        </div>
+      </div>
+
+      {/* Private Owner/Mod Overlay Panel */}
+      {panelOpen && canMod && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: "#fff",
+            zIndex: 20,
+            padding: 12,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              borderBottom: "1px solid #ddd",
+              paddingBottom: 8,
+            }}
+          >
+            <strong>{isOwner ? "Owner Control Panel" : "Moderator Panel"}</strong>
+            <button onClick={() => setPanelOpen(false)}>Close ✕</button>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {isOwner ? (
+              <button
+                onClick={() =>
+                  socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))
+                }
+              >
+                Whitelist: {whitelist ? "ON" : "OFF"}
+              </button>
+            ) : (
+              <span style={{ fontSize: 12, color: "#555" }}>
+                Whitelist is currently <strong>{whitelist ? "ON" : "OFF"}</strong>
+              </span>
+            )}
+            <button
+              onClick={() => {
+                if (confirm("Clear all chat messages for everyone?")) runAdminAction("clear_chat");
+              }}
+              style={{ color: "crimson" }}
+            >
+              Clear All Chat
+            </button>
+          </div>
+
+          {/* Both Owner and Mods can add usernames to the whitelist */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!wlInput.trim()) return;
+              runAdminAction("add_wl", wlInput.trim());
+              setWlInput("");
+            }}
+            style={{ display: "flex", gap: 6 }}
+          >
+            <input
+              placeholder="Add username to whitelist..."
+              value={wlInput}
+              onChange={(e) => setWlInput(e.target.value)}
+              style={{ flex: 1, padding: 4 }}
+            />
+            <button type="submit">Add to Whitelist</button>
+          </form>
+
+          <div style={{ fontSize: 13 }}>
+            <strong>Registered & Whitelisted Users ({adminUsers.length})</strong>
+            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+              {adminUsers.map((u) => (
+                <div
+                  key={u.username}
+                  style={{
+                    border: "1px solid #e5e7eb",
+                    borderRadius: 6,
+                    padding: 8,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 6,
+                  }}
+                >
+                  <div>
+                    <strong>{u.username}</strong>{" "}
+                    <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
+                    {u.banned && (
+                      <span style={{ fontSize: 11, color: "crimson", marginLeft: 6 }}>
+                        [BANNED]
+                      </span>
+                    )}
+                    {u.whitelisted && (
+                      <span style={{ fontSize: 11, color: "green", marginLeft: 6 }}>[WL]</span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    {isOwner && (
+                      <button
+                        onClick={() => {
+                          const newName = prompt(
+                            `Enter new username for ${u.username} (2-20 letters/numbers):`,
+                            u.username
+                          );
+                          if (newName && newName.trim() !== u.username) {
+                            runAdminAction("rename_user", u.username, { newName: newName.trim() });
+                          }
+                        }}
+                      >
+                        Rename
+                      </button>
+                    )}
+                    {u.role !== "owner" && (
+                      <>
+                        {!u.whitelisted && (
+                          <button onClick={() => runAdminAction("add_wl", u.username)}>WL</button>
+                        )}
+                        {isOwner && u.whitelisted && (
+                          <button onClick={() => runAdminAction("remove_wl", u.username)}>
+                            Un-WL
+                          </button>
+                        )}
+                        {isOwner && (
+                          <>
+                            <button onClick={() => runAdminAction("toggle_mod", u.username)}>
+                              {u.role === "mod" ? "Unmod" : "Make Mod"}
+                            </button>
+                            <button
+                              onClick={() => {
+                                const np = prompt(
+                                  `Enter new password for ${u.username} (min 4 chars):`
+                                );
+                                if (np && np.length >= 4)
+                                  runAdminAction("reset_pass", u.username, { newPass: np });
+                              }}
+                            >
+                              Reset Pass
+                            </button>
+                          </>
+                        )}
+                        <button onClick={() => runAdminAction("toggle_ban", u.username)}>
+                          {u.banned ? "Unban" : "Ban"}
+                        </button>
+                        {isOwner && (
+                          <button
+                            onClick={() => {
+                              if (confirm(`Delete account ${u.username}?`))
+                                runAdminAction("delete_user", u.username);
+                            }}
+                            style={{ color: "crimson" }}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
+        {messages.map((m) => (
+          <div
+            key={m.id}
+            style={{ marginBottom: 8, display: "flex", justifyContent: "space-between" }}
+          >
+            <div>
+              {m.role !== "member" && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "bold",
+                    color: m.role === "owner" ? "#b45309" : "#1d4ed8",
+                    marginRight: 5,
+                  }}
+                >
+                  [{m.role.toUpperCase()}]
+                </span>
+              )}
+              <strong>{m.user}</strong>{" "}
+              <span style={{ fontSize: 11, color: "#888", marginRight: 6 }}>
+                {formatTime(m.ts)}
+              </span>
+              <span>{m.text}</span>
+            </div>
+            {canMod && (
+              <button
+                onClick={() =>
+                  socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))
+                }
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "#999",
+                  cursor: "pointer",
+                }}
+                title="Delete message"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </div>
+
+      <form onSubmit={sendChat} style={{ display: "flex", gap: 6 }}>
+        <input
+          style={{ flex: 1, padding: 8 }}
+          placeholder="Type a message..."
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+        />
+        <button type="submit">Send</button>
+      </form>
+    </div>
+  );
 }
 
-export default {
-  async fetch(request: Request, env: Env) {
-    return (await routePartykitRequest(request, env)) || env.ASSETS.fetch(request);
-  },
-} satisfies ExportedHandler<Env>;
+createRoot(document.getElementById("root")!).render(<App />);
