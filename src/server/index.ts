@@ -130,7 +130,7 @@ export class Chat extends Server {
             .toArray();
           if (allowed.length === 0) {
             return Response.json(
-              { error: "Whitelist is ON. Ask the owner to whitelist your username first." },
+              { error: "Whitelist is ON. Ask the owner or a mod to whitelist your username first." },
               { status: 403 }
             );
           }
@@ -151,7 +151,7 @@ export class Chat extends Server {
       if (existing.banned) {
         return Response.json({ error: "You are banned from this chat." }, { status: 403 });
       }
-      if (existing.role !== "owner" && this.getWhitelistEnabled()) {
+      if (existing.role === "member" && this.getWhitelistEnabled()) {
         const allowed = this.ctx.storage.sql
           .exec(
             `SELECT username FROM whitelist WHERE lower(username) = lower(?)`,
@@ -208,7 +208,7 @@ export class Chat extends Server {
       return;
     }
 
-    if (user.role !== "owner" && this.getWhitelistEnabled()) {
+    if (user.role === "member" && this.getWhitelistEnabled()) {
       const allowed = this.ctx.storage.sql
         .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, user.username)
         .toArray();
@@ -262,7 +262,7 @@ export class Chat extends Server {
     }
 
     if (data.type === "admin_action" && (user.role === "owner" || user.role === "mod")) {
-      const target = String(data.target || "").trim();
+      const target = String(data.target || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
       const action = String(data.action || "");
       const targetUser = this.getUser(target);
 
@@ -281,15 +281,10 @@ export class Chat extends Server {
           nextBan,
           target
         );
-      } else if (action === "toggle_wl" && user.role === "owner" && target) {
-        const exists = this.ctx.storage.sql
-          .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, target)
-          .toArray();
-        if (exists.length > 0) {
-          this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
-        } else {
-          this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
-        }
+      } else if (action === "add_wl" && (user.role === "owner" || user.role === "mod") && target.length >= 2) {
+        this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
+      } else if (action === "remove_wl" && user.role === "owner" && target) {
+        this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
       } else if (action === "reset_pass" && user.role === "owner" && targetUser) {
         const newPass = String(data.newPass || "");
         if (newPass.length >= 4) {
