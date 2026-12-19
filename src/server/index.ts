@@ -214,9 +214,9 @@ export class Chat extends Server {
         msg.text,
         msg.ts
       );
-      this.ctx.storage.sql.exec(
-        `DELETE FROM messages WHERE id NOT IN (SELECT id FROM messages ORDER BY ts DESC LIMIT 100)`
-      );
+     const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
+
       this.broadcast(JSON.stringify({ type: "add", message: msg }));
     }
 
