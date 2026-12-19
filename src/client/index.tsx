@@ -268,8 +268,8 @@ function App() {
             <button onClick={() => setPanelOpen(false)}>Close ✕</button>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {isOwner && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {isOwner ? (
               <button
                 onClick={() =>
                   socket.send(JSON.stringify({ type: "toggle_whitelist", token: session.token }))
@@ -277,6 +277,10 @@ function App() {
               >
                 Whitelist: {whitelist ? "ON" : "OFF"}
               </button>
+            ) : (
+              <span style={{ fontSize: 12, color: "#555" }}>
+                Whitelist is currently <strong>{whitelist ? "ON" : "OFF"}</strong>
+              </span>
             )}
             <button
               onClick={() => {
@@ -288,25 +292,24 @@ function App() {
             </button>
           </div>
 
-          {isOwner && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!wlInput.trim()) return;
-                runAdminAction("toggle_wl", wlInput.trim());
-                setWlInput("");
-              }}
-              style={{ display: "flex", gap: 6 }}
-            >
-              <input
-                placeholder="Pre-whitelist a username..."
-                value={wlInput}
-                onChange={(e) => setWlInput(e.target.value)}
-                style={{ flex: 1, padding: 4 }}
-              />
-              <button type="submit">Add to Whitelist</button>
-            </form>
-          )}
+          {/* Both Owner and Mods can add usernames to the whitelist */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!wlInput.trim()) return;
+              runAdminAction("add_wl", wlInput.trim());
+              setWlInput("");
+            }}
+            style={{ display: "flex", gap: 6 }}
+          >
+            <input
+              placeholder="Add username to whitelist..."
+              value={wlInput}
+              onChange={(e) => setWlInput(e.target.value)}
+              style={{ flex: 1, padding: 4 }}
+            />
+            <button type="submit">Add to Whitelist</button>
+          </form>
 
           <div style={{ fontSize: 13 }}>
             <strong>Registered & Whitelisted Users ({adminUsers.length})</strong>
@@ -339,11 +342,16 @@ function App() {
                   </div>
                   {u.role !== "owner" && (
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {!u.whitelisted && (
+                        <button onClick={() => runAdminAction("add_wl", u.username)}>WL</button>
+                      )}
+                      {isOwner && u.whitelisted && (
+                        <button onClick={() => runAdminAction("remove_wl", u.username)}>
+                          Un-WL
+                        </button>
+                      )}
                       {isOwner && (
                         <>
-                          <button onClick={() => runAdminAction("toggle_wl", u.username)}>
-                            {u.whitelisted ? "Un-WL" : "WL"}
-                          </button>
                           <button onClick={() => runAdminAction("toggle_mod", u.username)}>
                             {u.role === "mod" ? "Unmod" : "Make Mod"}
                           </button>
