@@ -23,6 +23,7 @@ interface AdminUser {
   role: Role;
   banned: boolean;
   whitelisted: boolean;
+  online?: boolean;
 }
 
 function formatTime(ts: number) {
@@ -53,7 +54,13 @@ function App() {
   const [input, setInput] = useState("");
   const [whitelist, setWhitelist] = useState(false);
 
-  // Private Admin/Mod Panel state
+  // Client-side anti-spam warning & tracking refs
+  const [spamWarning, setSpamWarning] = useState<string | null>(null);
+  const msgTimestampsRef = useRef<number[]>([]);
+  const recentTextsRef = useRef<string[]>([]);
+
+  // Live online presence + Private Admin/Mod Panel state
+  const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
   const [panelOpen, setPanelOpen] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [wlInput, setWlInput] = useState("");
@@ -62,11 +69,21 @@ function App() {
   const socket = usePartySocket({
     party: "chat",
     room: "main",
+    onOpen() {
+      if (session?.token) {
+        socket.send(JSON.stringify({ type: "presence", token: session.token }));
+      }
+    },
     onMessage(evt) {
       const data = JSON.parse(evt.data);
       if (data.type === "init") {
         setMessages(data.messages || []);
         setWhitelist(!!data.whitelist);
+        if (Array.isArray(data.onlineUsers)) {
+          setOnlineUsers(data.onlineUsers);
+        }
+      } else if (data.type === "presence") {
+        setOnlineUsers(data.onlineUsers || []);
       } else if (data.type === "add") {
         setMessages((prev) => [...prev, data.message]);
       } else if (data.type === "delete") {
@@ -76,6 +93,9 @@ function App() {
       } else if (data.type === "admin_data") {
         setAdminUsers(data.users || []);
         setWhitelist(!!data.whitelist);
+        if (Array.isArray(data.onlineUsers)) {
+          setOnlineUsers(data.onlineUsers);
+        }
       } else if (data.type === "pass_changed") {
         setSession((prev) => {
           if (!prev) return null;
@@ -96,10 +116,17 @@ function App() {
           return updated;
         });
       } else if (data.type === "error") {
-        alert(data.message);
+        setSpamWarning(data.message);
       }
     },
   });
+
+  // Register online presence immediately whenever session changes or reconnects
+  useEffect(() => {
+    if (session?.token && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "presence", token: session.token }));
+    }
+  }, [session?.token, socket]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -123,11 +150,51 @@ function App() {
     try {
       localStorage.setItem("cf_chat_session", JSON.stringify(nextSession));
     } catch {}
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "presence", token: data.token }));
+    }
+  }
+
+  function checkClientAntiSpam(rawText: string): string | null {
+    if (session?.role === "owner") return null;
+
+    const now = Date.now();
+    const cleanText = rawText.trim().toLowerCase();
+    const recentTimestamps = msgTimestampsRef.current.filter((t) => now - t < 10_000);
+    const lastTs = recentTimestamps[recentTimestamps.length - 1] || 0;
+
+    // 1. Cooldown check (minimum 1.2s between messages)
+    if (now - lastTs < 1200) {
+      return "You're sending messages too fast. Please wait a second.";
+    }
+
+    // 2. Burst limit (max 4 messages per 10 seconds)
+    if (recentTimestamps.length >= 4) {
+      return "Slow down! Max 4 messages every 10 seconds.";
+    }
+
+    // 3. Repeated message check (blocks sending the same message 3+ times in a row)
+    const repeatCount = recentTextsRef.current.filter((m) => m === cleanText).length;
+    if (repeatCount >= 2) {
+      return "Please don't repeat the same message multiple times.";
+    }
+
+    msgTimestampsRef.current = [...recentTimestamps, now];
+    recentTextsRef.current = [...recentTextsRef.current.slice(-2), cleanText];
+    return null;
   }
 
   function sendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!input.trim() || !session) return;
+
+    const warning = checkClientAntiSpam(input);
+    if (warning) {
+      setSpamWarning(warning);
+      return;
+    }
+
+    setSpamWarning(null);
     socket.send(JSON.stringify({ type: "chat", token: session.token, text: input }));
     setInput("");
   }
@@ -163,9 +230,11 @@ function App() {
   function logout() {
     setSession(null);
     setPanelOpen(false);
+    setSpamWarning(null);
     try {
       localStorage.removeItem("cf_chat_session");
     } catch {}
+    socket.reconnect();
   }
 
   if (!session) {
@@ -207,6 +276,8 @@ function App() {
 
   const isOwner = session.role === "owner";
   const canMod = isOwner || session.role === "mod";
+  const onlineSet = new Set(onlineUsers.map((u) => u.toLowerCase()));
+  const onlineCount = adminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
 
   return (
     <div
@@ -321,97 +392,123 @@ function App() {
           </form>
 
           <div style={{ fontSize: 13 }}>
-            <strong>Registered & Whitelisted Users ({adminUsers.length})</strong>
+            <strong>
+              Registered & Whitelisted Users ({adminUsers.length}) —{" "}
+              <span style={{ color: "#16a34a" }}>{onlineCount} Online</span>
+            </strong>
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
-              {adminUsers.map((u) => (
-                <div
-                  key={u.username}
-                  style={{
-                    border: "1px solid #e5e7eb",
-                    borderRadius: 6,
-                    padding: 8,
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 6,
-                  }}
-                >
-                  <div>
-                    <strong>{u.username}</strong>{" "}
-                    <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
-                    {u.banned && (
-                      <span style={{ fontSize: 11, color: "crimson", marginLeft: 6 }}>
-                        [BANNED]
-                      </span>
-                    )}
-                    {u.whitelisted && (
-                      <span style={{ fontSize: 11, color: "green", marginLeft: 6 }}>[WL]</span>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                    {isOwner && (
-                      <button
-                        onClick={() => {
-                          const newName = prompt(
-                            `Enter new username for ${u.username} (2-20 letters/numbers):`,
-                            u.username
-                          );
-                          if (newName && newName.trim() !== u.username) {
-                            runAdminAction("rename_user", u.username, { newName: newName.trim() });
-                          }
+              {adminUsers.map((u) => {
+                const isOnline = onlineSet.has(u.username.toLowerCase());
+                return (
+                  <div
+                    key={u.username}
+                    style={{
+                      border: "1px solid #e5e7eb",
+                      borderRadius: 6,
+                      padding: 8,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <span
+                        title={isOnline ? "Online" : "Offline"}
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: "50%",
+                          backgroundColor: isOnline ? "#22c55e" : "#9ca3af",
+                          display: "inline-block",
+                        }}
+                      />
+                      <strong>{u.username}</strong>
+                      <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "bold",
+                          padding: "1px 5px",
+                          borderRadius: 4,
+                          backgroundColor: isOnline ? "#dcfce7" : "#f3f4f6",
+                          color: isOnline ? "#15803d" : "#6b7280",
                         }}
                       >
-                        Rename
-                      </button>
-                    )}
-                    {u.role !== "owner" && (
-                      <>
-                        {!u.whitelisted && (
-                          <button onClick={() => runAdminAction("add_wl", u.username)}>WL</button>
-                        )}
-                        {isOwner && u.whitelisted && (
-                          <button onClick={() => runAdminAction("remove_wl", u.username)}>
-                            Un-WL
-                          </button>
-                        )}
-                        {isOwner && (
-                          <>
-                            <button onClick={() => runAdminAction("toggle_mod", u.username)}>
-                              {u.role === "mod" ? "Unmod" : "Make Mod"}
+                        {isOnline ? "ONLINE" : "OFFLINE"}
+                      </span>
+                      {u.banned && (
+                        <span style={{ fontSize: 11, color: "crimson" }}>[BANNED]</span>
+                      )}
+                      {u.whitelisted && (
+                        <span style={{ fontSize: 11, color: "green" }}>[WL]</span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {isOwner && (
+                        <button
+                          onClick={() => {
+                            const newName = prompt(
+                              `Enter new username for ${u.username} (2-20 letters/numbers):`,
+                              u.username
+                            );
+                            if (newName && newName.trim() !== u.username) {
+                              runAdminAction("rename_user", u.username, { newName: newName.trim() });
+                            }
+                          }}
+                        >
+                          Rename
+                        </button>
+                      )}
+                      {u.role !== "owner" && (
+                        <>
+                          {!u.whitelisted && (
+                            <button onClick={() => runAdminAction("add_wl", u.username)}>WL</button>
+                          )}
+                          {isOwner && u.whitelisted && (
+                            <button onClick={() => runAdminAction("remove_wl", u.username)}>
+                              Un-WL
                             </button>
+                          )}
+                          {isOwner && (
+                            <>
+                              <button onClick={() => runAdminAction("toggle_mod", u.username)}>
+                                {u.role === "mod" ? "Unmod" : "Make Mod"}
+                              </button>
+                              <button
+                                onClick={() => {
+                                  const np = prompt(
+                                    `Enter new password for ${u.username} (min 4 chars):`
+                                  );
+                                  if (np && np.length >= 4)
+                                    runAdminAction("reset_pass", u.username, { newPass: np });
+                                }}
+                              >
+                                Reset Pass
+                              </button>
+                            </>
+                          )}
+                          <button onClick={() => runAdminAction("toggle_ban", u.username)}>
+                            {u.banned ? "Unban" : "Ban"}
+                          </button>
+                          {isOwner && (
                             <button
                               onClick={() => {
-                                const np = prompt(
-                                  `Enter new password for ${u.username} (min 4 chars):`
-                                );
-                                if (np && np.length >= 4)
-                                  runAdminAction("reset_pass", u.username, { newPass: np });
+                                if (confirm(`Delete account ${u.username}?`))
+                                  runAdminAction("delete_user", u.username);
                               }}
+                              style={{ color: "crimson" }}
                             >
-                              Reset Pass
+                              Delete
                             </button>
-                          </>
-                        )}
-                        <button onClick={() => runAdminAction("toggle_ban", u.username)}>
-                          {u.banned ? "Unban" : "Ban"}
-                        </button>
-                        {isOwner && (
-                          <button
-                            onClick={() => {
-                              if (confirm(`Delete account ${u.username}?`))
-                                runAdminAction("delete_user", u.username);
-                            }}
-                            style={{ color: "crimson" }}
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </>
-                    )}
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -463,12 +560,49 @@ function App() {
         <div ref={bottomRef} />
       </div>
 
+      {/* Client-side anti-spam warning banner */}
+      {spamWarning && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            backgroundColor: "#fee2e2",
+            color: "#b91c1c",
+            border: "1px solid #fecaca",
+            borderRadius: 4,
+            padding: "6px 10px",
+            marginBottom: 6,
+            fontSize: 12,
+          }}
+        >
+          <span>⚠️ {spamWarning}</span>
+          <button
+            type="button"
+            onClick={() => setSpamWarning(null)}
+            style={{
+              border: "none",
+              background: "transparent",
+              color: "#b91c1c",
+              cursor: "pointer",
+              fontWeight: "bold",
+              padding: "0 4px",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       <form onSubmit={sendChat} style={{ display: "flex", gap: 6 }}>
         <input
           style={{ flex: 1, padding: 8 }}
           placeholder="Type a message..."
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (spamWarning) setSpamWarning(null);
+          }}
         />
         <button type="submit">Send</button>
       </form>
