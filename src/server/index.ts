@@ -17,6 +17,12 @@ interface ChatMsg {
   ts: number;
 }
 
+interface ConnState {
+  username?: string;
+  msgTimestamps?: number[];
+  recentTexts?: string[];
+}
+
 async function hashPass(password: string): Promise<string> {
   const data = new TextEncoder().encode(password + "cf-chat-salt-v1");
   const buf = await crypto.subtle.digest("SHA-256", data);
@@ -73,6 +79,19 @@ export class Chat extends Server {
     return rows[0] ?? null;
   }
 
+  private getOnlineUsernames(): string[] {
+    const online = new Set<string>();
+    for (const conn of this.getConnections<ConnState>()) {
+      const uname = conn.state?.username;
+      if (uname) online.add(uname);
+    }
+    return Array.from(online);
+  }
+
+  private broadcastPresence() {
+    this.broadcast(JSON.stringify({ type: "presence", onlineUsers: this.getOnlineUsernames() }));
+  }
+
   private sendAdminData(connection: Connection) {
     const users = this.ctx.storage.sql
       .exec(`SELECT username, role, banned FROM users ORDER BY rowid ASC`)
@@ -81,22 +100,35 @@ export class Chat extends Server {
       .exec(`SELECT username FROM whitelist`)
       .toArray() as { username: string }[];
     const wlSet = new Set(wlRows.map((r) => r.username.toLowerCase()));
+    const onlineSet = new Set(this.getOnlineUsernames().map((u) => u.toLowerCase()));
 
     const list = users.map((u) => ({
       username: u.username,
       role: u.role,
       banned: !!u.banned,
       whitelisted: wlSet.has(u.username.toLowerCase()),
+      online: onlineSet.has(u.username.toLowerCase()),
     }));
 
     for (const r of wlRows) {
       if (!users.some((u) => u.username.toLowerCase() === r.username.toLowerCase())) {
-        list.push({ username: r.username, role: "member", banned: false, whitelisted: true });
+        list.push({
+          username: r.username,
+          role: "member",
+          banned: false,
+          whitelisted: true,
+          online: onlineSet.has(r.username.toLowerCase()),
+        });
       }
     }
 
     connection.send(
-      JSON.stringify({ type: "admin_data", users: list, whitelist: this.getWhitelistEnabled() })
+      JSON.stringify({
+        type: "admin_data",
+        users: list,
+        whitelist: this.getWhitelistEnabled(),
+        onlineUsers: this.getOnlineUsernames(),
+      })
     );
   }
 
@@ -186,11 +218,24 @@ export class Chat extends Server {
         type: "init",
         messages: history,
         whitelist: this.getWhitelistEnabled(),
+        onlineUsers: this.getOnlineUsernames(),
       })
     );
   }
 
-  async onMessage(connection: Connection, raw: WSMessage) {
+  onClose(connection: Connection<ConnState>) {
+    if (connection.state?.username) {
+      this.broadcastPresence();
+    }
+  }
+
+  onError(connection: Connection<ConnState>) {
+    if (connection.state?.username) {
+      this.broadcastPresence();
+    }
+  }
+
+  async onMessage(connection: Connection<ConnState>, raw: WSMessage) {
     if (typeof raw !== "string") return;
     let data: any;
     try {
@@ -208,6 +253,16 @@ export class Chat extends Server {
       return;
     }
 
+    const prevState = connection.state || {};
+    if (prevState.username !== user.username) {
+      connection.setState({ ...prevState, username: user.username });
+      this.broadcastPresence();
+    }
+
+    if (data.type === "presence") {
+      return;
+    }
+
     if (user.role === "member" && this.getWhitelistEnabled()) {
       const allowed = this.ctx.storage.sql
         .exec(`SELECT username FROM whitelist WHERE lower(username) = lower(?)`, user.username)
@@ -221,6 +276,53 @@ export class Chat extends Server {
     if (data.type === "chat") {
       const text = String(data.text || "").trim().slice(0, 500);
       if (!text) return;
+
+      if (user.role !== "owner") {
+        const now = Date.now();
+        const cleanText = text.toLowerCase();
+        const state = connection.state || {};
+        const timestamps = (state.msgTimestamps || []).filter((t) => now - t < 10_000);
+        const recentTexts = state.recentTexts || [];
+
+        const lastTs = timestamps[timestamps.length - 1] || 0;
+        if (now - lastTs < 1200) {
+          connection.send(
+            JSON.stringify({
+              type: "error",
+              message: "You're sending messages too fast. Please wait a second.",
+            })
+          );
+          return;
+        }
+
+        if (timestamps.length >= 4) {
+          connection.send(
+            JSON.stringify({
+              type: "error",
+              message: "Slow down! Max 4 messages every 10 seconds.",
+            })
+          );
+          return;
+        }
+
+        const repeatCount = recentTexts.filter((m) => m === cleanText).length;
+        if (repeatCount >= 2) {
+          connection.send(
+            JSON.stringify({
+              type: "error",
+              message: "Please don't repeat the same message multiple times.",
+            })
+          );
+          return;
+        }
+
+        connection.setState({
+          ...state,
+          username: user.username,
+          msgTimestamps: [...timestamps, now],
+          recentTexts: [...recentTexts.slice(-2), cleanText],
+        });
+      }
 
       const msg: ChatMsg = {
         id: crypto.randomUUID(),
@@ -326,7 +428,13 @@ export class Chat extends Server {
           targetUser.username
         );
 
-        // Refresh chat history for everyone so past messages reflect the new name
+        for (const conn of this.getConnections<ConnState>()) {
+          if (conn.state?.username?.toLowerCase() === targetUser.username.toLowerCase()) {
+            conn.setState({ ...conn.state, username: cleanNew });
+          }
+        }
+        this.broadcastPresence();
+
         const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
         const history = this.ctx.storage.sql
           .exec(
@@ -339,7 +447,6 @@ export class Chat extends Server {
           JSON.stringify({ type: "init", messages: history, whitelist: this.getWhitelistEnabled() })
         );
 
-        // If the owner renamed themselves, keep their session active
         if (targetUser.username.toLowerCase() === user.username.toLowerCase()) {
           connection.send(
             JSON.stringify({
