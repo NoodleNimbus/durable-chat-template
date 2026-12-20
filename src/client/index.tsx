@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import usePartySocket from "partysocket/react";
 
 type Role = "owner" | "mod" | "member";
+type TagColor = "red" | "orange" | "yellow" | "green" | "blue" | "purple";
 
 interface ChatMsg {
   id: string;
@@ -12,6 +13,8 @@ interface ChatMsg {
   ts: number;
   reply_user?: string | null;
   reply_text?: string | null;
+  tag_text?: string | null;
+  tag_color?: TagColor | string | null;
 }
 
 interface Session {
@@ -27,6 +30,43 @@ interface AdminUser {
   mutedUntil?: number;
   whitelisted: boolean;
   online?: boolean;
+  tagText?: string;
+  tagColor?: TagColor | string;
+}
+
+const TAG_STYLES: Record<
+  TagColor,
+  { bg: string; text: string; border: string; label: string }
+> = {
+  red: { bg: "#fee2e2", text: "#b91c1c", border: "#fca5a5", label: "Red" },
+  orange: { bg: "#ffedd5", text: "#c2410c", border: "#fdba74", label: "Orange" },
+  yellow: { bg: "#fef9c3", text: "#a16207", border: "#fde047", label: "Yellow" },
+  green: { bg: "#dcfce7", text: "#15803d", border: "#86efac", label: "Green" },
+  blue: { bg: "#dbeafe", text: "#1d4ed8", border: "#93c5fd", label: "Blue" },
+  purple: { bg: "#f3e8ff", text: "#7e22ce", border: "#d8b4fe", label: "Purple" },
+};
+
+function renderCustomTag(text?: string | null, color?: string | null) {
+  if (!text) return null;
+  const key = (color && color in TAG_STYLES ? color : "blue") as TagColor;
+  const style = TAG_STYLES[key];
+  return (
+    <span
+      style={{
+        fontSize: 10,
+        fontWeight: "bold",
+        padding: "1px 5px",
+        borderRadius: 4,
+        backgroundColor: style.bg,
+        color: style.text,
+        border: `1px solid ${style.border}`,
+        marginRight: 5,
+        display: "inline-block",
+      }}
+    >
+      {text}
+    </span>
+  );
 }
 
 function formatTime(ts: number) {
@@ -68,6 +108,11 @@ function App() {
   // Word & link filter settings (Admin/Mod panel)
   const [blockLinks, setBlockLinks] = useState(false);
   const [bannedWordsDraft, setBannedWordsDraft] = useState("");
+
+  // Owner custom tag editor state inside Panel
+  const [editingTagUser, setEditingTagUser] = useState<string | null>(null);
+  const [tagTextDraft, setTagTextDraft] = useState("");
+  const [tagColorDraft, setTagColorDraft] = useState<TagColor>("blue");
 
   // Client-side anti-spam warning & tracking refs
   const [spamWarning, setSpamWarning] = useState<string | null>(null);
@@ -302,6 +347,7 @@ function App() {
   function openPanel() {
     if (!session) return;
     setPanelOpen(true);
+    setEditingTagUser(null);
     socket.send(JSON.stringify({ type: "get_admin_data", token: session.token }));
   }
 
@@ -310,6 +356,21 @@ function App() {
     socket.send(
       JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra })
     );
+  }
+
+  function openTagEditor(u: AdminUser) {
+    setEditingTagUser(u.username);
+    setTagTextDraft(u.tagText || "");
+    const existingColor = (u.tagColor && u.tagColor in TAG_STYLES ? u.tagColor : "blue") as TagColor;
+    setTagColorDraft(existingColor);
+  }
+
+  function saveCustomTag(targetUsername: string) {
+    runAdminAction("set_custom_tag", targetUsername, {
+      tagText: tagTextDraft.trim(),
+      tagColor: tagColorDraft,
+    });
+    setEditingTagUser(null);
   }
 
   function handleChangeOwnPass() {
@@ -330,6 +391,7 @@ function App() {
   function logout() {
     setSession(null);
     setPanelOpen(false);
+    setEditingTagUser(null);
     setSpamWarning(null);
     setReplyingTo(null);
     setOnlineDropdownOpen(false);
@@ -665,6 +727,8 @@ function App() {
               {adminUsers.map((u) => {
                 const isOnline = onlineSet.has(u.username.toLowerCase());
                 const isMuted = (u.mutedUntil || 0) > Date.now();
+                const isEditingThisTag = editingTagUser === u.username;
+
                 return (
                   <div
                     key={u.username}
@@ -673,140 +737,250 @@ function App() {
                       borderRadius: 6,
                       padding: 8,
                       display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      flexWrap: "wrap",
+                      flexDirection: "column",
                       gap: 6,
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                      <span
-                        title={isOnline ? "Online" : "Offline"}
-                        style={{
-                          width: 9,
-                          height: 9,
-                          borderRadius: "50%",
-                          backgroundColor: isOnline ? "#22c55e" : "#9ca3af",
-                          display: "inline-block",
-                        }}
-                      />
-                      <strong>{u.username}</strong>
-                      <span style={{ fontSize: 11, color: "#555" }}>({u.role.toUpperCase()})</span>
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: "bold",
-                          padding: "1px 5px",
-                          borderRadius: 4,
-                          backgroundColor: isOnline ? "#dcfce7" : "#f3f4f6",
-                          color: isOnline ? "#15803d" : "#6b7280",
-                        }}
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                      }}
+                    >
+                      <div
+                        style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}
                       >
-                        {isOnline ? "ONLINE" : "OFFLINE"}
-                      </span>
-                      {isMuted && (
-                        <span style={{ fontSize: 11, color: "#d97706", fontWeight: "bold" }}>
-                          [MUTED]
+                        <span
+                          title={isOnline ? "Online" : "Offline"}
+                          style={{
+                            width: 9,
+                            height: 9,
+                            borderRadius: "50%",
+                            backgroundColor: isOnline ? "#22c55e" : "#9ca3af",
+                            display: "inline-block",
+                          }}
+                        />
+                        <strong>{u.username}</strong>
+                        <span style={{ fontSize: 11, color: "#555" }}>
+                          ({u.role.toUpperCase()})
                         </span>
-                      )}
-                      {u.banned && (
-                        <span style={{ fontSize: 11, color: "crimson" }}>[BANNED]</span>
-                      )}
-                      {u.whitelisted && (
-                        <span style={{ fontSize: 11, color: "green" }}>[WL]</span>
-                      )}
-                    </div>
-                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                      {isOwner && (
-                        <button
-                          onClick={() => {
-                            const newName = prompt(
-                              `Enter new username for ${u.username} (2-20 letters/numbers):`,
-                              u.username
-                            );
-                            if (newName && newName.trim() !== u.username) {
-                              runAdminAction("rename_user", u.username, { newName: newName.trim() });
-                            }
+                        {renderCustomTag(u.tagText, u.tagColor)}
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "bold",
+                            padding: "1px 5px",
+                            borderRadius: 4,
+                            backgroundColor: isOnline ? "#dcfce7" : "#f3f4f6",
+                            color: isOnline ? "#15803d" : "#6b7280",
                           }}
                         >
-                          Rename
-                        </button>
-                      )}
-                      {u.role !== "owner" && (
-                        <>
-                          {!u.whitelisted && (
-                            <button onClick={() => runAdminAction("add_wl", u.username)}>WL</button>
-                          )}
-                          {isOwner && u.whitelisted && (
-                            <button onClick={() => runAdminAction("remove_wl", u.username)}>
-                              Un-WL
+                          {isOnline ? "ONLINE" : "OFFLINE"}
+                        </span>
+                        {isMuted && (
+                          <span style={{ fontSize: 11, color: "#d97706", fontWeight: "bold" }}>
+                            [MUTED]
+                          </span>
+                        )}
+                        {u.banned && (
+                          <span style={{ fontSize: 11, color: "crimson" }}>[BANNED]</span>
+                        )}
+                        {u.whitelisted && (
+                          <span style={{ fontSize: 11, color: "green" }}>[WL]</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                        {isOwner && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isEditingThisTag ? setEditingTagUser(null) : openTagEditor(u)
+                              }
+                            >
+                              {u.tagText ? "Edit Tag" : "Tag"}
                             </button>
-                          )}
-                          {!(session.role === "mod" && u.role === "mod") && (
-                            <>
-                              {isMuted ? (
-                                <button
-                                  onClick={() =>
-                                    runAdminAction("mute_user", u.username, { minutes: 0 })
-                                  }
-                                >
-                                  Unmute
-                                </button>
-                              ) : (
-                                <>
-                                  <button
-                                    onClick={() =>
-                                      runAdminAction("mute_user", u.username, { minutes: 5 })
-                                    }
-                                  >
-                                    Mute 5m
-                                  </button>
-                                  <button
-                                    onClick={() =>
-                                      runAdminAction("mute_user", u.username, { minutes: 60 })
-                                    }
-                                  >
-                                    Mute 1h
-                                  </button>
-                                </>
-                              )}
-                            </>
-                          )}
-                          {isOwner && (
-                            <>
-                              <button onClick={() => runAdminAction("toggle_mod", u.username)}>
-                                {u.role === "mod" ? "Unmod" : "Make Mod"}
-                              </button>
-                              <button
-                                onClick={() => {
-                                  const np = prompt(
-                                    `Enter new password for ${u.username} (min 4 chars):`
-                                  );
-                                  if (np && np.length >= 4)
-                                    runAdminAction("reset_pass", u.username, { newPass: np });
-                                }}
-                              >
-                                Reset Pass
-                              </button>
-                            </>
-                          )}
-                          <button onClick={() => runAdminAction("toggle_ban", u.username)}>
-                            {u.banned ? "Unban" : "Ban"}
-                          </button>
-                          {isOwner && (
                             <button
                               onClick={() => {
-                                if (confirm(`Delete account ${u.username}?`))
-                                  runAdminAction("delete_user", u.username);
+                                const newName = prompt(
+                                  `Enter new username for ${u.username} (2-20 letters/numbers):`,
+                                  u.username
+                                );
+                                if (newName && newName.trim() !== u.username) {
+                                  runAdminAction("rename_user", u.username, {
+                                    newName: newName.trim(),
+                                  });
+                                }
                               }}
-                              style={{ color: "crimson" }}
                             >
-                              Delete
+                              Rename
                             </button>
-                          )}
-                        </>
-                      )}
+                          </>
+                        )}
+                        {u.role !== "owner" && (
+                          <>
+                            {!u.whitelisted && (
+                              <button onClick={() => runAdminAction("add_wl", u.username)}>
+                                WL
+                              </button>
+                            )}
+                            {isOwner && u.whitelisted && (
+                              <button onClick={() => runAdminAction("remove_wl", u.username)}>
+                                Un-WL
+                              </button>
+                            )}
+                            {!(session.role === "mod" && u.role === "mod") && (
+                              <>
+                                {isMuted ? (
+                                  <button
+                                    onClick={() =>
+                                      runAdminAction("mute_user", u.username, { minutes: 0 })
+                                    }
+                                  >
+                                    Unmute
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      onClick={() =>
+                                        runAdminAction("mute_user", u.username, { minutes: 5 })
+                                      }
+                                    >
+                                      Mute 5m
+                                    </button>
+                                    <button
+                                      onClick={() =>
+                                        runAdminAction("mute_user", u.username, { minutes: 60 })
+                                      }
+                                    >
+                                      Mute 1h
+                                    </button>
+                                  </>
+                                )}
+                              </>
+                            )}
+                            {isOwner && (
+                              <>
+                                <button onClick={() => runAdminAction("toggle_mod", u.username)}>
+                                  {u.role === "mod" ? "Unmod" : "Make Mod"}
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    const np = prompt(
+                                      `Enter new password for ${u.username} (min 4 chars):`
+                                    );
+                                    if (np && np.length >= 4)
+                                      runAdminAction("reset_pass", u.username, { newPass: np });
+                                  }}
+                                >
+                                  Reset Pass
+                                </button>
+                              </>
+                            )}
+                            <button onClick={() => runAdminAction("toggle_ban", u.username)}>
+                              {u.banned ? "Unban" : "Ban"}
+                            </button>
+                            {isOwner && (
+                              <button
+                                onClick={() => {
+                                  if (confirm(`Delete account ${u.username}?`))
+                                    runAdminAction("delete_user", u.username);
+                                }}
+                                style={{ color: "crimson" }}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
                     </div>
+
+                    {/* Inline Owner Custom Tag Editor */}
+                    {isOwner && isEditingThisTag && (
+                      <div
+                        style={{
+                          backgroundColor: "#f9fafb",
+                          border: "1px solid #e5e7eb",
+                          borderRadius: 4,
+                          padding: 6,
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <input
+                          placeholder="Tag name (e.g. VIP, OG)..."
+                          maxLength={16}
+                          value={tagTextDraft}
+                          onChange={(e) => setTagTextDraft(e.target.value)}
+                          style={{ padding: "3px 6px", fontSize: 12, width: 140 }}
+                        />
+                        <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                          {(Object.keys(TAG_STYLES) as TagColor[]).map((c) => {
+                            const s = TAG_STYLES[c];
+                            const selected = tagColorDraft === c;
+                            return (
+                              <button
+                                key={c}
+                                type="button"
+                                onClick={() => setTagColorDraft(c)}
+                                title={s.label}
+                                style={{
+                                  width: 20,
+                                  height: 20,
+                                  borderRadius: "50%",
+                                  backgroundColor: s.bg,
+                                  border: selected
+                                    ? `2px solid ${s.text}`
+                                    : `1px solid ${s.border}`,
+                                  cursor: "pointer",
+                                  padding: 0,
+                                  fontSize: 10,
+                                  fontWeight: "bold",
+                                  color: s.text,
+                                }}
+                              >
+                                {selected ? "✓" : ""}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => saveCustomTag(u.username)}
+                          style={{ fontSize: 12, fontWeight: "bold" }}
+                        >
+                          Save Tag
+                        </button>
+                        {u.tagText && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              runAdminAction("set_custom_tag", u.username, {
+                                tagText: "",
+                                tagColor: "blue",
+                              });
+                              setEditingTagUser(null);
+                            }}
+                            style={{ fontSize: 12, color: "crimson" }}
+                          >
+                            Remove
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setEditingTagUser(null)}
+                          style={{ fontSize: 12 }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -858,6 +1032,7 @@ function App() {
                     [{m.role.toUpperCase()}]
                   </span>
                 )}
+                {renderCustomTag(m.tag_text, m.tag_color)}
                 <strong>{m.user}</strong>{" "}
                 <span style={{ fontSize: 11, color: "#888", marginRight: 6 }}>
                   {formatTime(m.ts)}
