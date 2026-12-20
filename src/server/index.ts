@@ -7,6 +7,7 @@ interface UserRow {
   password_hash: string;
   role: Role;
   banned: number;
+  muted_until?: number;
 }
 
 interface ChatMsg {
@@ -15,6 +16,8 @@ interface ChatMsg {
   role: Role;
   text: string;
   ts: number;
+  reply_user?: string | null;
+  reply_text?: string | null;
 }
 
 interface ConnState {
@@ -57,22 +60,66 @@ export class Chat extends Server {
         username TEXT PRIMARY KEY
       );
     `);
+
+    // Safe additive column migrations for existing databases
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE users ADD COLUMN muted_until INTEGER DEFAULT 0`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN reply_user TEXT`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN reply_text TEXT`);
+    } catch {}
+
     this.ctx.storage.sql.exec(
       `INSERT OR IGNORE INTO config (key, value) VALUES ('whitelist_enabled', '0')`
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO config (key, value) VALUES ('announcement', '')`
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO config (key, value) VALUES ('block_links', '0')`
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO config (key, value) VALUES ('banned_words', '')`
+    );
+  }
+
+  private getConfig(key: string, fallback = ""): string {
+    const row = this.ctx.storage.sql
+      .exec(`SELECT value FROM config WHERE key = ?`, key)
+      .one() as { value: string } | null;
+    return row?.value ?? fallback;
+  }
+
+  private setConfig(key: string, value: string) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      key,
+      value
     );
   }
 
   private getWhitelistEnabled(): boolean {
-    const row = this.ctx.storage.sql
-      .exec(`SELECT value FROM config WHERE key = 'whitelist_enabled'`)
-      .one() as { value: string } | null;
-    return row?.value === "1";
+    return this.getConfig("whitelist_enabled", "0") === "1";
+  }
+
+  private getBlockLinks(): boolean {
+    return this.getConfig("block_links", "0") === "1";
+  }
+
+  private getBannedWords(): string[] {
+    return this.getConfig("banned_words", "")
+      .split(",")
+      .map((w) => w.trim().toLowerCase())
+      .filter(Boolean);
   }
 
   private getUser(username: string): UserRow | null {
     const rows = this.ctx.storage.sql
       .exec(
-        `SELECT username, password_hash, role, banned FROM users WHERE lower(username) = lower(?)`,
+        `SELECT username, password_hash, role, banned, COALESCE(muted_until, 0) as muted_until FROM users WHERE lower(username) = lower(?)`,
         username
       )
       .toArray() as unknown as UserRow[];
@@ -92,10 +139,24 @@ export class Chat extends Server {
     this.broadcast(JSON.stringify({ type: "presence", onlineUsers: this.getOnlineUsernames() }));
   }
 
+  private getRecentHistory() {
+    const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+    return this.ctx.storage.sql
+      .exec(
+        `SELECT id, user, role, text, ts, reply_user, reply_text FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
+        fiveDaysAgo
+      )
+      .toArray()
+      .reverse();
+  }
+
   private sendAdminData(connection: Connection) {
+    const now = Date.now();
     const users = this.ctx.storage.sql
-      .exec(`SELECT username, role, banned FROM users ORDER BY rowid ASC`)
-      .toArray() as { username: string; role: Role; banned: number }[];
+      .exec(
+        `SELECT username, role, banned, COALESCE(muted_until, 0) as muted_until FROM users ORDER BY rowid ASC`
+      )
+      .toArray() as { username: string; role: Role; banned: number; muted_until: number }[];
     const wlRows = this.ctx.storage.sql
       .exec(`SELECT username FROM whitelist`)
       .toArray() as { username: string }[];
@@ -106,6 +167,7 @@ export class Chat extends Server {
       username: u.username,
       role: u.role,
       banned: !!u.banned,
+      mutedUntil: u.muted_until > now ? u.muted_until : 0,
       whitelisted: wlSet.has(u.username.toLowerCase()),
       online: onlineSet.has(u.username.toLowerCase()),
     }));
@@ -116,6 +178,7 @@ export class Chat extends Server {
           username: r.username,
           role: "member",
           banned: false,
+          mutedUntil: 0,
           whitelisted: true,
           online: onlineSet.has(r.username.toLowerCase()),
         });
@@ -127,6 +190,9 @@ export class Chat extends Server {
         type: "admin_data",
         users: list,
         whitelist: this.getWhitelistEnabled(),
+        announcement: this.getConfig("announcement", ""),
+        blockLinks: this.getBlockLinks(),
+        bannedWords: this.getConfig("banned_words", ""),
         onlineUsers: this.getOnlineUsernames(),
       })
     );
@@ -169,7 +235,7 @@ export class Chat extends Server {
         }
         const role: Role = userCount === 0 ? "owner" : "member";
         this.ctx.storage.sql.exec(
-          `INSERT INTO users (username, password_hash, role, banned) VALUES (?, ?, ?, 0)`,
+          `INSERT INTO users (username, password_hash, role, banned, muted_until) VALUES (?, ?, ?, 0, 0)`,
           cleanName,
           pwHash,
           role
@@ -205,19 +271,12 @@ export class Chat extends Server {
   }
 
   onConnect(connection: Connection) {
-    const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-    const history = this.ctx.storage.sql
-      .exec(
-        `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
-        fiveDaysAgo
-      )
-      .toArray()
-      .reverse();
     connection.send(
       JSON.stringify({
         type: "init",
-        messages: history,
+        messages: this.getRecentHistory(),
         whitelist: this.getWhitelistEnabled(),
+        announcement: this.getConfig("announcement", ""),
         onlineUsers: this.getOnlineUsernames(),
       })
     );
@@ -273,13 +332,63 @@ export class Chat extends Server {
       }
     }
 
+    // Broadcast ephemeral typing indicator (do not broadcast if user is currently muted)
+    if (data.type === "typing") {
+      if ((user.muted_until || 0) > Date.now()) return;
+      this.broadcast(
+        JSON.stringify({ type: "typing", username: user.username }),
+        [connection.id]
+      );
+      return;
+    }
+
     if (data.type === "chat") {
       const text = String(data.text || "").trim().slice(0, 500);
       if (!text) return;
 
+      const now = Date.now();
+
+      // 1. Check Temporary Mute / Timeout
+      if ((user.muted_until || 0) > now) {
+        const secsLeft = Math.ceil(((user.muted_until || 0) - now) / 1000);
+        const label =
+          secsLeft >= 60 ? `${Math.ceil(secsLeft / 60)} min` : `${secsLeft} sec`;
+        connection.send(
+          JSON.stringify({
+            type: "error",
+            message: `You are muted for ${label} more.`,
+          })
+        );
+        return;
+      }
+
+      // 2. Word & Link Filter (exempt owner)
       if (user.role !== "owner") {
-        const now = Date.now();
-        const cleanText = text.toLowerCase();
+        if (this.getBlockLinks() && /(https?:\/\/|www\.|\.[a-z]{2,}\/)/i.test(text)) {
+          connection.send(
+            JSON.stringify({
+              type: "error",
+              message: "Links are currently blocked in this chat.",
+            })
+          );
+          return;
+        }
+
+        const lowerText = text.toLowerCase();
+        const bannedWords = this.getBannedWords();
+        const matchedWord = bannedWords.find((w) => lowerText.includes(w));
+        if (matchedWord) {
+          connection.send(
+            JSON.stringify({
+              type: "error",
+              message: "Your message contains a blocked word.",
+            })
+          );
+          return;
+        }
+
+        // 3. Rate Limit & Repeat Check
+        const cleanText = lowerText;
         const state = connection.state || {};
         const timestamps = (state.msgTimestamps || []).filter((t) => now - t < 10_000);
         const recentTexts = state.recentTexts || [];
@@ -324,22 +433,33 @@ export class Chat extends Server {
         });
       }
 
+      const replyUser = data.replyUser
+        ? String(data.replyUser).trim().slice(0, 20)
+        : null;
+      const replyText = data.replyText
+        ? String(data.replyText).trim().slice(0, 120)
+        : null;
+
       const msg: ChatMsg = {
         id: crypto.randomUUID(),
         user: user.username,
         role: user.role,
         text,
-        ts: Date.now(),
+        ts: now,
+        reply_user: replyUser,
+        reply_text: replyText,
       };
       this.ctx.storage.sql.exec(
-        `INSERT INTO messages (id, user, role, text, ts) VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, user, role, text, ts, reply_user, reply_text) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         msg.id,
         msg.user,
         msg.role,
         msg.text,
-        msg.ts
+        msg.ts,
+        msg.reply_user,
+        msg.reply_text
       );
-      const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
+      const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
       this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
       this.broadcast(JSON.stringify({ type: "add", message: msg }));
     }
@@ -351,10 +471,7 @@ export class Chat extends Server {
 
     if (data.type === "toggle_whitelist" && user.role === "owner") {
       const next = this.getWhitelistEnabled() ? "0" : "1";
-      this.ctx.storage.sql.exec(
-        `UPDATE config SET value = ? WHERE key = 'whitelist_enabled'`,
-        next
-      );
+      this.setConfig("whitelist_enabled", next);
       this.broadcast(JSON.stringify({ type: "whitelist", enabled: next === "1" }));
       this.sendAdminData(connection);
     }
@@ -368,7 +485,30 @@ export class Chat extends Server {
       const action = String(data.action || "");
       const targetUser = this.getUser(target);
 
-      if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
+      if (action === "set_announcement") {
+        const text = String(data.text || "").trim().slice(0, 240);
+        this.setConfig("announcement", text);
+        this.broadcast(JSON.stringify({ type: "announcement", text }));
+      } else if (action === "toggle_block_links") {
+        const next = this.getBlockLinks() ? "0" : "1";
+        this.setConfig("block_links", next);
+      } else if (action === "set_banned_words") {
+        const words = String(data.words || "").trim().slice(0, 500);
+        this.setConfig("banned_words", words);
+      } else if (
+        action === "mute_user" &&
+        targetUser &&
+        targetUser.role !== "owner" &&
+        !(user.role === "mod" && targetUser.role === "mod")
+      ) {
+        const mins = Math.max(0, Number(data.minutes) || 0);
+        const until = mins > 0 ? Date.now() + mins * 60 * 1000 : 0;
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET muted_until = ? WHERE lower(username) = lower(?)`,
+          until,
+          target
+        );
+      } else if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
         const nextRole = targetUser.role === "mod" ? "member" : "mod";
         this.ctx.storage.sql.exec(
           `UPDATE users SET role = ? WHERE lower(username) = lower(?)`,
@@ -427,6 +567,11 @@ export class Chat extends Server {
           cleanNew,
           targetUser.username
         );
+        this.ctx.storage.sql.exec(
+          `UPDATE messages SET reply_user = ? WHERE lower(reply_user) = lower(?)`,
+          cleanNew,
+          targetUser.username
+        );
 
         for (const conn of this.getConnections<ConnState>()) {
           if (conn.state?.username?.toLowerCase() === targetUser.username.toLowerCase()) {
@@ -435,16 +580,14 @@ export class Chat extends Server {
         }
         this.broadcastPresence();
 
-        const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-        const history = this.ctx.storage.sql
-          .exec(
-            `SELECT id, user, role, text, ts FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
-            fiveDaysAgo
-          )
-          .toArray()
-          .reverse();
         this.broadcast(
-          JSON.stringify({ type: "init", messages: history, whitelist: this.getWhitelistEnabled() })
+          JSON.stringify({
+            type: "init",
+            messages: this.getRecentHistory(),
+            whitelist: this.getWhitelistEnabled(),
+            announcement: this.getConfig("announcement", ""),
+            onlineUsers: this.getOnlineUsernames(),
+          })
         );
 
         if (targetUser.username.toLowerCase() === user.username.toLowerCase()) {
@@ -467,7 +610,13 @@ export class Chat extends Server {
       } else if (action === "clear_chat" && (user.role === "owner" || user.role === "mod")) {
         this.ctx.storage.sql.exec(`DELETE FROM messages`);
         this.broadcast(
-          JSON.stringify({ type: "init", messages: [], whitelist: this.getWhitelistEnabled() })
+          JSON.stringify({
+            type: "init",
+            messages: [],
+            whitelist: this.getWhitelistEnabled(),
+            announcement: this.getConfig("announcement", ""),
+            onlineUsers: this.getOnlineUsernames(),
+          })
         );
       }
 
