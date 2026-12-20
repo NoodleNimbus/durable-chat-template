@@ -10,6 +10,8 @@ interface ChatMsg {
   role: Role;
   text: string;
   ts: number;
+  reply_user?: string | null;
+  reply_text?: string | null;
 }
 
 interface Session {
@@ -22,6 +24,7 @@ interface AdminUser {
   username: string;
   role: Role;
   banned: boolean;
+  mutedUntil?: number;
   whitelisted: boolean;
   online?: boolean;
 }
@@ -54,6 +57,18 @@ function App() {
   const [input, setInput] = useState("");
   const [whitelist, setWhitelist] = useState(false);
 
+  // Pinned announcement, reply-to quote, typing indicators, & online header popover
+  const [announcement, setAnnouncement] = useState("");
+  const [announcementDraft, setAnnouncementDraft] = useState("");
+  const [replyingTo, setReplyingTo] = useState<{ user: string; text: string } | null>(null);
+  const [typingUsers, setTypingUsers] = useState<Record<string, number>>({});
+  const [onlineDropdownOpen, setOnlineDropdownOpen] = useState(false);
+  const lastTypingSentRef = useRef<number>(0);
+
+  // Word & link filter settings (Admin/Mod panel)
+  const [blockLinks, setBlockLinks] = useState(false);
+  const [bannedWordsDraft, setBannedWordsDraft] = useState("");
+
   // Client-side anti-spam warning & tracking refs
   const [spamWarning, setSpamWarning] = useState<string | null>(null);
   const msgTimestampsRef = useRef<number[]>([]);
@@ -83,13 +98,30 @@ function App() {
       if (data.type === "init") {
         setMessages(data.messages || []);
         setWhitelist(!!data.whitelist);
+        setAnnouncement(data.announcement || "");
         if (Array.isArray(data.onlineUsers)) {
           setOnlineUsers(data.onlineUsers);
         }
       } else if (data.type === "presence") {
         setOnlineUsers(data.onlineUsers || []);
+      } else if (data.type === "announcement") {
+        setAnnouncement(data.text || "");
+      } else if (data.type === "typing") {
+        if (data.username && data.username !== session?.username) {
+          setTypingUsers((prev) => ({
+            ...prev,
+            [data.username]: Date.now() + 3000,
+          }));
+        }
       } else if (data.type === "add") {
         setMessages((prev) => [...prev, data.message]);
+        if (data.message?.user) {
+          setTypingUsers((prev) => {
+            const copy = { ...prev };
+            delete copy[data.message.user];
+            return copy;
+          });
+        }
       } else if (data.type === "delete") {
         setMessages((prev) => prev.filter((m) => m.id !== data.id));
       } else if (data.type === "whitelist") {
@@ -97,6 +129,10 @@ function App() {
       } else if (data.type === "admin_data") {
         setAdminUsers(data.users || []);
         setWhitelist(!!data.whitelist);
+        setAnnouncement(data.announcement || "");
+        setAnnouncementDraft(data.announcement || "");
+        setBlockLinks(!!data.blockLinks);
+        setBannedWordsDraft(data.bannedWords || "");
         if (Array.isArray(data.onlineUsers)) {
           setOnlineUsers(data.onlineUsers);
         }
@@ -124,6 +160,26 @@ function App() {
       }
     },
   });
+
+  // Clean up expired typing indicators every second
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setTypingUsers((prev) => {
+        let changed = false;
+        const next: Record<string, number> = {};
+        for (const [user, expiresAt] of Object.entries(prev)) {
+          if (expiresAt > now) {
+            next[user] = expiresAt;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Register online presence immediately whenever session changes or reconnects
   useEffect(() => {
@@ -200,6 +256,19 @@ function App() {
     return null;
   }
 
+  function handleInputChange(value: string) {
+    setInput(value);
+    if (spamWarning) setSpamWarning(null);
+
+    if (session && value.trim() && socket.readyState === WebSocket.OPEN) {
+      const now = Date.now();
+      if (now - lastTypingSentRef.current > 2000) {
+        lastTypingSentRef.current = now;
+        socket.send(JSON.stringify({ type: "typing", token: session.token }));
+      }
+    }
+  }
+
   function sendChat(e: React.FormEvent) {
     e.preventDefault();
     if (!input.trim() || !session) return;
@@ -211,8 +280,17 @@ function App() {
     }
 
     setSpamWarning(null);
-    socket.send(JSON.stringify({ type: "chat", token: session.token, text: input }));
+    socket.send(
+      JSON.stringify({
+        type: "chat",
+        token: session.token,
+        text: input,
+        replyUser: replyingTo?.user || null,
+        replyText: replyingTo?.text || null,
+      })
+    );
     setInput("");
+    setReplyingTo(null);
 
     requestAnimationFrame(() => {
       if (chatContainerRef.current) {
@@ -227,7 +305,7 @@ function App() {
     socket.send(JSON.stringify({ type: "get_admin_data", token: session.token }));
   }
 
-  function runAdminAction(action: string, target?: string, extra?: Record<string, string>) {
+  function runAdminAction(action: string, target?: string, extra?: Record<string, string | number>) {
     if (!session) return;
     socket.send(
       JSON.stringify({ type: "admin_action", token: session.token, action, target, ...extra })
@@ -253,6 +331,8 @@ function App() {
     setSession(null);
     setPanelOpen(false);
     setSpamWarning(null);
+    setReplyingTo(null);
+    setOnlineDropdownOpen(false);
     isInitialLoadRef.current = true;
     try {
       localStorage.removeItem("cf_chat_session");
@@ -301,6 +381,7 @@ function App() {
   const canMod = isOwner || session.role === "mod";
   const onlineSet = new Set(onlineUsers.map((u) => u.toLowerCase()));
   const onlineCount = adminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
+  const activeTypers = Object.keys(typingUsers);
 
   return (
     <div
@@ -313,6 +394,7 @@ function App() {
         position: "relative",
       }}
     >
+      {/* Top Bar */}
       <div
         style={{
           display: "flex",
@@ -322,16 +404,86 @@ function App() {
           paddingBottom: 6,
           flexWrap: "wrap",
           gap: 6,
+          position: "relative",
         }}
       >
-        <div>
-          <strong>{session.username}</strong>{" "}
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <strong>{session.username}</strong>
           <span
             style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: "#eee" }}
           >
             {session.role.toUpperCase()}
           </span>
+          <button
+            type="button"
+            onClick={() => setOnlineDropdownOpen((v) => !v)}
+            style={{
+              fontSize: 11,
+              padding: "2px 8px",
+              borderRadius: 12,
+              border: "1px solid #bbf7d0",
+              background: "#f0fdf4",
+              color: "#15803d",
+              cursor: "pointer",
+              fontWeight: "bold",
+            }}
+            title="Click to see who is online"
+          >
+            🟢 {onlineUsers.length} Online
+          </button>
         </div>
+
+        {/* Clickable Online Users Popover */}
+        {onlineDropdownOpen && (
+          <div
+            style={{
+              position: "absolute",
+              top: "100%",
+              left: 0,
+              marginTop: 4,
+              background: "#fff",
+              border: "1px solid #d1d5db",
+              borderRadius: 6,
+              padding: "8px 12px",
+              boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
+              zIndex: 15,
+              minWidth: 180,
+              fontSize: 12,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 6,
+                borderBottom: "1px solid #eee",
+                paddingBottom: 4,
+              }}
+            >
+              <strong>Online Now ({onlineUsers.length})</strong>
+              <button
+                type="button"
+                onClick={() => setOnlineDropdownOpen(false)}
+                style={{ border: "none", background: "transparent", cursor: "pointer" }}
+              >
+                ✕
+              </button>
+            </div>
+            {onlineUsers.length === 0 ? (
+              <div style={{ color: "#6b7280" }}>No users online</div>
+            ) : (
+              <ul style={{ margin: 0, paddingLeft: 16 }}>
+                {onlineUsers.map((u) => (
+                  <li key={u} style={{ marginBottom: 2 }}>
+                    {u}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: 6 }}>
           {canMod && (
             <button onClick={openPanel} style={{ fontWeight: "bold" }}>
@@ -342,6 +494,45 @@ function App() {
           <button onClick={logout}>Log out</button>
         </div>
       </div>
+
+      {/* Pinned Announcement Banner */}
+      {announcement && (
+        <div
+          style={{
+            backgroundColor: "#fef9c3",
+            border: "1px solid #fde047",
+            color: "#854d0e",
+            padding: "6px 10px",
+            borderRadius: 4,
+            marginTop: 6,
+            fontSize: 12,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <span>
+            📌 <strong>Announcement:</strong> {announcement}
+          </span>
+          {canMod && (
+            <button
+              type="button"
+              onClick={() => runAdminAction("set_announcement", undefined, { text: "" })}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "#854d0e",
+                cursor: "pointer",
+                fontSize: 11,
+                textDecoration: "underline",
+              }}
+            >
+              Unpin
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Private Owner/Mod Overlay Panel */}
       {panelOpen && canMod && (
@@ -371,6 +562,7 @@ function App() {
             <button onClick={() => setPanelOpen(false)}>Close ✕</button>
           </div>
 
+          {/* General Controls */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             {isOwner ? (
               <button
@@ -382,9 +574,12 @@ function App() {
               </button>
             ) : (
               <span style={{ fontSize: 12, color: "#555" }}>
-                Whitelist is currently <strong>{whitelist ? "ON" : "OFF"}</strong>
+                Whitelist: <strong>{whitelist ? "ON" : "OFF"}</strong>
               </span>
             )}
+            <button onClick={() => runAdminAction("toggle_block_links")}>
+              Block Links: {blockLinks ? "ON" : "OFF"}
+            </button>
             <button
               onClick={() => {
                 if (confirm("Clear all chat messages for everyone?")) runAdminAction("clear_chat");
@@ -395,7 +590,53 @@ function App() {
             </button>
           </div>
 
-          {/* Both Owner and Mods can add usernames to the whitelist */}
+          {/* Pinned Announcement Editor */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runAdminAction("set_announcement", undefined, { text: announcementDraft });
+            }}
+            style={{ display: "flex", gap: 6 }}
+          >
+            <input
+              placeholder="Set pinned announcement banner..."
+              value={announcementDraft}
+              onChange={(e) => setAnnouncementDraft(e.target.value)}
+              style={{ flex: 1, padding: 4 }}
+            />
+            <button type="submit">Pin</button>
+            {announcement && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAnnouncementDraft("");
+                  runAdminAction("set_announcement", undefined, { text: "" });
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </form>
+
+          {/* Word Filter Editor */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runAdminAction("set_banned_words", undefined, { words: bannedWordsDraft });
+              alert("Blocked words updated!");
+            }}
+            style={{ display: "flex", gap: 6 }}
+          >
+            <input
+              placeholder="Blocked words (comma-separated, e.g. word1, word2)..."
+              value={bannedWordsDraft}
+              onChange={(e) => setBannedWordsDraft(e.target.value)}
+              style={{ flex: 1, padding: 4 }}
+            />
+            <button type="submit">Save Words</button>
+          </form>
+
+          {/* Whitelist Add Form */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -414,6 +655,7 @@ function App() {
             <button type="submit">Add to Whitelist</button>
           </form>
 
+          {/* Users List */}
           <div style={{ fontSize: 13 }}>
             <strong>
               Registered & Whitelisted Users ({adminUsers.length}) —{" "}
@@ -422,6 +664,7 @@ function App() {
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
               {adminUsers.map((u) => {
                 const isOnline = onlineSet.has(u.username.toLowerCase());
+                const isMuted = (u.mutedUntil || 0) > Date.now();
                 return (
                   <div
                     key={u.username}
@@ -461,6 +704,11 @@ function App() {
                       >
                         {isOnline ? "ONLINE" : "OFFLINE"}
                       </span>
+                      {isMuted && (
+                        <span style={{ fontSize: 11, color: "#d97706", fontWeight: "bold" }}>
+                          [MUTED]
+                        </span>
+                      )}
                       {u.banned && (
                         <span style={{ fontSize: 11, color: "crimson" }}>[BANNED]</span>
                       )}
@@ -493,6 +741,36 @@ function App() {
                             <button onClick={() => runAdminAction("remove_wl", u.username)}>
                               Un-WL
                             </button>
+                          )}
+                          {!(session.role === "mod" && u.role === "mod") && (
+                            <>
+                              {isMuted ? (
+                                <button
+                                  onClick={() =>
+                                    runAdminAction("mute_user", u.username, { minutes: 0 })
+                                  }
+                                >
+                                  Unmute
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    onClick={() =>
+                                      runAdminAction("mute_user", u.username, { minutes: 5 })
+                                    }
+                                  >
+                                    Mute 5m
+                                  </button>
+                                  <button
+                                    onClick={() =>
+                                      runAdminAction("mute_user", u.username, { minutes: 60 })
+                                    }
+                                  >
+                                    Mute 1h
+                                  </button>
+                                </>
+                              )}
+                            </>
                           )}
                           {isOwner && (
                             <>
@@ -537,53 +815,143 @@ function App() {
         </div>
       )}
 
+      {/* Messages Feed */}
       <div ref={chatContainerRef} style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
         {messages.map((m) => (
           <div
             key={m.id}
-            style={{ marginBottom: 8, display: "flex", justifyContent: "space-between" }}
+            style={{
+              marginBottom: 8,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              gap: 6,
+            }}
           >
-            <div>
-              {m.role !== "member" && (
-                <span
+            <div style={{ flex: 1, minWidth: 0 }}>
+              {m.reply_user && m.reply_text && (
+                <div
                   style={{
-                    fontSize: 10,
-                    fontWeight: "bold",
-                    color: m.role === "owner" ? "#b45309" : "#1d4ed8",
-                    marginRight: 5,
+                    fontSize: 11,
+                    color: "#6b7280",
+                    borderLeft: "2px solid #cbd5e1",
+                    paddingLeft: 6,
+                    marginBottom: 2,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
                   }}
                 >
-                  [{m.role.toUpperCase()}]
-                </span>
+                  ↩ <strong>{m.reply_user}:</strong> {m.reply_text}
+                </div>
               )}
-              <strong>{m.user}</strong>{" "}
-              <span style={{ fontSize: 11, color: "#888", marginRight: 6 }}>
-                {formatTime(m.ts)}
-              </span>
-              <span>{m.text}</span>
+              <div>
+                {m.role !== "member" && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "bold",
+                      color: m.role === "owner" ? "#b45309" : "#1d4ed8",
+                      marginRight: 5,
+                    }}
+                  >
+                    [{m.role.toUpperCase()}]
+                  </span>
+                )}
+                <strong>{m.user}</strong>{" "}
+                <span style={{ fontSize: 11, color: "#888", marginRight: 6 }}>
+                  {formatTime(m.ts)}
+                </span>
+                <span>{m.text}</span>
+              </div>
             </div>
-            {canMod && (
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <button
-                onClick={() =>
-                  socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))
-                }
+                type="button"
+                onClick={() => setReplyingTo({ user: m.user, text: m.text })}
                 style={{
                   border: "none",
                   background: "transparent",
                   color: "#999",
                   cursor: "pointer",
+                  fontSize: 12,
                 }}
-                title="Delete message"
+                title="Reply to message"
               >
-                ×
+                ↩
               </button>
-            )}
+              {canMod && (
+                <button
+                  onClick={() =>
+                    socket.send(JSON.stringify({ type: "delete", token: session.token, id: m.id }))
+                  }
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "#999",
+                    cursor: "pointer",
+                  }}
+                  title="Delete message"
+                >
+                  ×
+                </button>
+              )}
+            </div>
           </div>
         ))}
         <div ref={bottomRef} />
       </div>
 
-      {/* Client-side anti-spam warning banner */}
+      {/* Live Typing Indicator */}
+      {activeTypers.length > 0 && (
+        <div style={{ fontSize: 11, color: "#6b7280", fontStyle: "italic", marginBottom: 4 }}>
+          {activeTypers.length === 1
+            ? `${activeTypers[0]} is typing...`
+            : `${activeTypers.join(", ")} are typing...`}
+        </div>
+      )}
+
+      {/* Reply Quote Preview Bar */}
+      {replyingTo && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            backgroundColor: "#f3f4f6",
+            borderLeft: "3px solid #3b82f6",
+            padding: "4px 8px",
+            marginBottom: 6,
+            fontSize: 12,
+            borderRadius: 3,
+          }}
+        >
+          <span
+            style={{
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              marginRight: 8,
+            }}
+          >
+            Replying to <strong>{replyingTo.user}</strong>: {replyingTo.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => setReplyingTo(null)}
+            style={{
+              border: "none",
+              background: "transparent",
+              cursor: "pointer",
+              fontWeight: "bold",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Client-side anti-spam / mute / filter warning banner */}
       {spamWarning && (
         <div
           style={{
@@ -617,15 +985,13 @@ function App() {
         </div>
       )}
 
+      {/* Chat Input Form */}
       <form onSubmit={sendChat} style={{ display: "flex", gap: 6 }}>
         <input
           style={{ flex: 1, padding: 8 }}
-          placeholder="Type a message..."
+          placeholder={replyingTo ? `Reply to ${replyingTo.user}...` : "Type a message..."}
           value={input}
-          onChange={(e) => {
-            setInput(e.target.value);
-            if (spamWarning) setSpamWarning(null);
-          }}
+          onChange={(e) => handleInputChange(e.target.value)}
         />
         <button type="submit">Send</button>
       </form>
