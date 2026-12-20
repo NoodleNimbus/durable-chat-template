@@ -442,7 +442,12 @@ function App() {
   const isOwner = session.role === "owner";
   const canMod = isOwner || session.role === "mod";
   const onlineSet = new Set(onlineUsers.map((u) => u.toLowerCase()));
-  const onlineCount = adminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
+  const sortedAdminUsers = [...adminUsers].sort((a, b) => {
+    const aOnline = onlineSet.has(a.username.toLowerCase()) ? 1 : 0;
+    const bOnline = onlineSet.has(b.username.toLowerCase()) ? 1 : 0;
+    return bOnline - aOnline;
+  });
+  const onlineCount = sortedAdminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
   const activeTypers = Object.keys(typingUsers);
 
   return (
@@ -717,14 +722,14 @@ function App() {
             <button type="submit">Add to Whitelist</button>
           </form>
 
-          {/* Users List */}
+          {/* Users List (Sorted with Online Users at the Top) */}
           <div style={{ fontSize: 13 }}>
             <strong>
-              Registered & Whitelisted Users ({adminUsers.length}) —{" "}
+              Registered & Whitelisted Users ({sortedAdminUsers.length}) —{" "}
               <span style={{ color: "#16a34a" }}>{onlineCount} Online</span>
             </strong>
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
-              {adminUsers.map((u) => {
+              {sortedAdminUsers.map((u) => {
                 const isOnline = onlineSet.has(u.username.toLowerCase());
                 const isMuted = (u.mutedUntil || 0) > Date.now();
                 const isEditingThisTag = editingTagUser === u.username;
