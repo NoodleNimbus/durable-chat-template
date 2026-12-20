@@ -64,7 +64,11 @@ function App() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [wlInput, setWlInput] = useState("");
+
+  // Scroll management refs
+  const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const isInitialLoadRef = useRef(true);
 
   const socket = usePartySocket({
     party: "chat",
@@ -128,9 +132,23 @@ function App() {
     }
   }, [session?.token, socket]);
 
+  // Start at the bottom on load/login, and auto-scroll smoothly when near the bottom
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    const container = chatContainerRef.current;
+    if (!container || messages.length === 0) return;
+
+    if (isInitialLoadRef.current) {
+      container.scrollTop = container.scrollHeight;
+      isInitialLoadRef.current = false;
+      return;
+    }
+
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom < 120) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [messages, session]);
 
   async function handleAuth(e: React.FormEvent) {
     e.preventDefault();
@@ -145,6 +163,7 @@ function App() {
       setAuthError(data.error || "Login failed.");
       return;
     }
+    isInitialLoadRef.current = true;
     const nextSession = { username: data.username, role: data.role, token: data.token };
     setSession(nextSession);
     try {
@@ -163,17 +182,14 @@ function App() {
     const recentTimestamps = msgTimestampsRef.current.filter((t) => now - t < 10_000);
     const lastTs = recentTimestamps[recentTimestamps.length - 1] || 0;
 
-    // 1. Cooldown check (minimum 1.2s between messages)
     if (now - lastTs < 1200) {
       return "You're sending messages too fast. Please wait a second.";
     }
 
-    // 2. Burst limit (max 4 messages per 10 seconds)
     if (recentTimestamps.length >= 4) {
       return "Slow down! Max 4 messages every 10 seconds.";
     }
 
-    // 3. Repeated message check (blocks sending the same message 3+ times in a row)
     const repeatCount = recentTextsRef.current.filter((m) => m === cleanText).length;
     if (repeatCount >= 2) {
       return "Please don't repeat the same message multiple times.";
@@ -197,6 +213,12 @@ function App() {
     setSpamWarning(null);
     socket.send(JSON.stringify({ type: "chat", token: session.token, text: input }));
     setInput("");
+
+    requestAnimationFrame(() => {
+      if (chatContainerRef.current) {
+        chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
+      }
+    });
   }
 
   function openPanel() {
@@ -231,6 +253,7 @@ function App() {
     setSession(null);
     setPanelOpen(false);
     setSpamWarning(null);
+    isInitialLoadRef.current = true;
     try {
       localStorage.removeItem("cf_chat_session");
     } catch {}
@@ -514,7 +537,7 @@ function App() {
         </div>
       )}
 
-      <div style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
+      <div ref={chatContainerRef} style={{ flex: 1, overflowY: "auto", padding: "10px 0" }}>
         {messages.map((m) => (
           <div
             key={m.id}
