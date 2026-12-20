@@ -1,16 +1,6 @@
 import { type Connection, Server, type WSMessage, routePartykitRequest } from "partyserver";
 
 type Role = "owner" | "mod" | "member";
-type TagColor = "red" | "orange" | "yellow" | "green" | "blue" | "purple";
-
-const ALLOWED_TAG_COLORS = new Set<TagColor>([
-  "red",
-  "orange",
-  "yellow",
-  "green",
-  "blue",
-  "purple",
-]);
 
 interface UserRow {
   username: string;
@@ -19,7 +9,7 @@ interface UserRow {
   banned: number;
   muted_until?: number;
   tag_text?: string | null;
-  tag_color?: TagColor | null;
+  tag_color?: string | null;
 }
 
 interface ChatMsg {
@@ -31,7 +21,7 @@ interface ChatMsg {
   reply_user?: string | null;
   reply_text?: string | null;
   tag_text?: string | null;
-  tag_color?: TagColor | null;
+  tag_color?: string | null;
 }
 
 interface ConnState {
@@ -39,6 +29,8 @@ interface ConnState {
   msgTimestamps?: number[];
   recentTexts?: string[];
 }
+
+const VALID_TAG_COLORS = new Set(["red", "orange", "yellow", "green", "blue", "purple"]);
 
 async function hashPass(password: string): Promise<string> {
   const data = new TextEncoder().encode(password + "cf-chat-salt-v1");
@@ -83,13 +75,19 @@ export class Chat extends Server {
       this.ctx.storage.sql.exec(`ALTER TABLE users ADD COLUMN tag_text TEXT DEFAULT ''`);
     } catch {}
     try {
-      this.ctx.storage.sql.exec(`ALTER TABLE users ADD COLUMN tag_color TEXT DEFAULT ''`);
+      this.ctx.storage.sql.exec(`ALTER TABLE users ADD COLUMN tag_color TEXT DEFAULT 'blue'`);
     } catch {}
     try {
       this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN reply_user TEXT`);
     } catch {}
     try {
       this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN reply_text TEXT`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN tag_text TEXT`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN tag_color TEXT`);
     } catch {}
 
     this.ctx.storage.sql.exec(
@@ -139,29 +137,11 @@ export class Chat extends Server {
   private getUser(username: string): UserRow | null {
     const rows = this.ctx.storage.sql
       .exec(
-        `SELECT username, password_hash, role, banned, COALESCE(muted_until, 0) as muted_until, COALESCE(tag_text, '') as tag_text, COALESCE(tag_color, '') as tag_color FROM users WHERE lower(username) = lower(?)`,
+        `SELECT username, password_hash, role, banned, COALESCE(muted_until, 0) as muted_until, COALESCE(tag_text, '') as tag_text, COALESCE(tag_color, 'blue') as tag_color FROM users WHERE lower(username) = lower(?)`,
         username
       )
       .toArray() as unknown as UserRow[];
     return rows[0] ?? null;
-  }
-
-  private getUserTagsMap(): Record<string, { text: string; color: TagColor }> {
-    const rows = this.ctx.storage.sql
-      .exec(
-        `SELECT username, tag_text, tag_color FROM users WHERE tag_text IS NOT NULL AND tag_text != ''`
-      )
-      .toArray() as { username: string; tag_text: string; tag_color: string }[];
-    const map: Record<string, { text: string; color: TagColor }> = {};
-    for (const r of rows) {
-      if (ALLOWED_TAG_COLORS.has(r.tag_color as TagColor)) {
-        map[r.username.toLowerCase()] = {
-          text: r.tag_text,
-          color: r.tag_color as TagColor,
-        };
-      }
-    }
-    return map;
   }
 
   private getOnlineUsernames(): string[] {
@@ -174,41 +154,25 @@ export class Chat extends Server {
   }
 
   private broadcastPresence() {
-    this.broadcast(
-      JSON.stringify({
-        type: "presence",
-        onlineUsers: this.getOnlineUsernames(),
-        userTags: this.getUserTagsMap(),
-      })
-    );
+    this.broadcast(JSON.stringify({ type: "presence", onlineUsers: this.getOnlineUsernames() }));
   }
 
   private getRecentHistory() {
     const fiveDaysAgo = Date.now() - 5 * 24 * 60 * 60 * 1000;
-    const rows = this.ctx.storage.sql
+    return this.ctx.storage.sql
       .exec(
-        `SELECT id, user, role, text, ts, reply_user, reply_text FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
+        `SELECT id, user, role, text, ts, reply_user, reply_text, tag_text, tag_color FROM messages WHERE ts >= ? ORDER BY ts DESC LIMIT 100`,
         fiveDaysAgo
       )
       .toArray()
-      .reverse() as ChatMsg[];
-
-    const tagsMap = this.getUserTagsMap();
-    return rows.map((m) => {
-      const tag = tagsMap[m.user.toLowerCase()];
-      return {
-        ...m,
-        tag_text: tag?.text || null,
-        tag_color: tag?.color || null,
-      };
-    });
+      .reverse();
   }
 
   private sendAdminData(connection: Connection) {
     const now = Date.now();
     const users = this.ctx.storage.sql
       .exec(
-        `SELECT username, role, banned, COALESCE(muted_until, 0) as muted_until, COALESCE(tag_text, '') as tag_text, COALESCE(tag_color, '') as tag_color FROM users ORDER BY rowid ASC`
+        `SELECT username, role, banned, COALESCE(muted_until, 0) as muted_until, COALESCE(tag_text, '') as tag_text, COALESCE(tag_color, 'blue') as tag_color FROM users ORDER BY rowid ASC`
       )
       .toArray() as {
       username: string;
@@ -232,7 +196,7 @@ export class Chat extends Server {
       whitelisted: wlSet.has(u.username.toLowerCase()),
       online: onlineSet.has(u.username.toLowerCase()),
       tagText: u.tag_text || "",
-      tagColor: ALLOWED_TAG_COLORS.has(u.tag_color as TagColor) ? u.tag_color : "",
+      tagColor: u.tag_color || "blue",
     }));
 
     for (const r of wlRows) {
@@ -245,7 +209,7 @@ export class Chat extends Server {
           whitelisted: true,
           online: onlineSet.has(r.username.toLowerCase()),
           tagText: "",
-          tagColor: "",
+          tagColor: "blue",
         });
       }
     }
@@ -259,7 +223,6 @@ export class Chat extends Server {
         blockLinks: this.getBlockLinks(),
         bannedWords: this.getConfig("banned_words", ""),
         onlineUsers: this.getOnlineUsernames(),
-        userTags: this.getUserTagsMap(),
       })
     );
   }
@@ -301,7 +264,7 @@ export class Chat extends Server {
         }
         const role: Role = userCount === 0 ? "owner" : "member";
         this.ctx.storage.sql.exec(
-          `INSERT INTO users (username, password_hash, role, banned, muted_until, tag_text, tag_color) VALUES (?, ?, ?, 0, 0, '', '')`,
+          `INSERT INTO users (username, password_hash, role, banned, muted_until, tag_text, tag_color) VALUES (?, ?, ?, 0, 0, '', 'blue')`,
           cleanName,
           pwHash,
           role
@@ -344,7 +307,6 @@ export class Chat extends Server {
         whitelist: this.getWhitelistEnabled(),
         announcement: this.getConfig("announcement", ""),
         onlineUsers: this.getOnlineUsernames(),
-        userTags: this.getUserTagsMap(),
       })
     );
   }
@@ -506,10 +468,9 @@ export class Chat extends Server {
       const replyText = data.replyText
         ? String(data.replyText).trim().slice(0, 120)
         : null;
-
-      const validColor = ALLOWED_TAG_COLORS.has(user.tag_color as TagColor)
-        ? (user.tag_color as TagColor)
-        : null;
+      const tagText = user.tag_text ? String(user.tag_text).trim().slice(0, 16) : null;
+      const tagColor =
+        user.tag_color && VALID_TAG_COLORS.has(user.tag_color) ? user.tag_color : "blue";
 
       const msg: ChatMsg = {
         id: crypto.randomUUID(),
@@ -519,18 +480,20 @@ export class Chat extends Server {
         ts: now,
         reply_user: replyUser,
         reply_text: replyText,
-        tag_text: user.tag_text || null,
-        tag_color: user.tag_text ? validColor : null,
+        tag_text: tagText,
+        tag_color: tagColor,
       };
       this.ctx.storage.sql.exec(
-        `INSERT INTO messages (id, user, role, text, ts, reply_user, reply_text) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, user, role, text, ts, reply_user, reply_text, tag_text, tag_color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         msg.id,
         msg.user,
         msg.role,
         msg.text,
         msg.ts,
         msg.reply_user,
-        msg.reply_text
+        msg.reply_text,
+        msg.tag_text,
+        msg.tag_color
       );
       const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
       this.ctx.storage.sql.exec(`DELETE FROM messages WHERE ts < ?`, fiveDaysAgo);
@@ -568,26 +531,31 @@ export class Chat extends Server {
       } else if (action === "set_banned_words") {
         const words = String(data.words || "").trim().slice(0, 500);
         this.setConfig("banned_words", words);
-      } else if (action === "set_user_tag" && user.role === "owner" && targetUser) {
-        const tagText = String(data.tagText || "").trim().slice(0, 16);
-        const rawColor = String(data.tagColor || "").trim().toLowerCase() as TagColor;
-        if (!tagText || !ALLOWED_TAG_COLORS.has(rawColor)) {
-          this.ctx.storage.sql.exec(
-            `UPDATE users SET tag_text = '', tag_color = '' WHERE lower(username) = lower(?)`,
-            targetUser.username
-          );
-        } else {
-          this.ctx.storage.sql.exec(
-            `UPDATE users SET tag_text = ?, tag_color = ? WHERE lower(username) = lower(?)`,
-            tagText,
-            rawColor,
-            targetUser.username
-          );
-        }
+      } else if (action === "set_custom_tag" && user.role === "owner" && targetUser) {
+        const cleanTag = String(data.tagText || "").trim().slice(0, 16);
+        const rawColor = String(data.tagColor || "blue").toLowerCase();
+        const cleanColor = VALID_TAG_COLORS.has(rawColor) ? rawColor : "blue";
+
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET tag_text = ?, tag_color = ? WHERE lower(username) = lower(?)`,
+          cleanTag,
+          cleanColor,
+          targetUser.username
+        );
+        this.ctx.storage.sql.exec(
+          `UPDATE messages SET tag_text = ?, tag_color = ? WHERE lower(user) = lower(?)`,
+          cleanTag || null,
+          cleanColor,
+          targetUser.username
+        );
+
         this.broadcast(
           JSON.stringify({
-            type: "tags_updated",
-            userTags: this.getUserTagsMap(),
+            type: "init",
+            messages: this.getRecentHistory(),
+            whitelist: this.getWhitelistEnabled(),
+            announcement: this.getConfig("announcement", ""),
+            onlineUsers: this.getOnlineUsernames(),
           })
         );
       } else if (
@@ -603,12 +571,7 @@ export class Chat extends Server {
           until,
           target
         );
-      } else if (
-        action === "toggle_mod" &&
-        user.role === "owner" &&
-        targetUser &&
-        targetUser.role !== "owner"
-      ) {
+      } else if (action === "toggle_mod" && user.role === "owner" && targetUser && targetUser.role !== "owner") {
         const nextRole = targetUser.role === "mod" ? "member" : "mod";
         this.ctx.storage.sql.exec(
           `UPDATE users SET role = ? WHERE lower(username) = lower(?)`,
@@ -623,11 +586,7 @@ export class Chat extends Server {
           nextBan,
           target
         );
-      } else if (
-        action === "add_wl" &&
-        (user.role === "owner" || user.role === "mod") &&
-        target.length >= 2
-      ) {
+      } else if (action === "add_wl" && (user.role === "owner" || user.role === "mod") && target.length >= 2) {
         this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO whitelist (username) VALUES (?)`, target);
       } else if (action === "remove_wl" && user.role === "owner" && target) {
         this.ctx.storage.sql.exec(`DELETE FROM whitelist WHERE lower(username) = lower(?)`, target);
@@ -691,7 +650,6 @@ export class Chat extends Server {
             whitelist: this.getWhitelistEnabled(),
             announcement: this.getConfig("announcement", ""),
             onlineUsers: this.getOnlineUsernames(),
-            userTags: this.getUserTagsMap(),
           })
         );
 
@@ -721,7 +679,6 @@ export class Chat extends Server {
             whitelist: this.getWhitelistEnabled(),
             announcement: this.getConfig("announcement", ""),
             onlineUsers: this.getOnlineUsernames(),
-            userTags: this.getUserTagsMap(),
           })
         );
       }
