@@ -43,13 +43,11 @@ function matchesBannedWord(text: string, bannedWords: string[]): boolean {
 
     let corePattern: string;
     if (w.includes("*")) {
-      // Replace each '*' with '[a-z0-9]*' so wildcards work at the start, middle, or end
       corePattern = w
         .split("*")
         .map((part) => escapeRegExp(part))
         .join("[a-z0-9]*");
     } else {
-      // Exact whole-word match plus common English suffixes
       corePattern = `${escapeRegExp(w)}(?:s|es|ed|ing|er|ers|y)?`;
     }
 
@@ -94,7 +92,6 @@ export class Chat extends Server {
       );
     `);
 
-    // Safe additive column migrations for existing databases
     try {
       this.ctx.storage.sql.exec(`ALTER TABLE users ADD COLUMN muted_until INTEGER DEFAULT 0`);
     } catch {}
@@ -195,7 +192,7 @@ export class Chat extends Server {
       .reverse();
   }
 
-  private sendAdminData(connection: Connection) {
+  private sendAdminData(connection: Connection, viewerRole: Role) {
     const now = Date.now();
     const users = this.ctx.storage.sql
       .exec(
@@ -248,7 +245,7 @@ export class Chat extends Server {
         whitelist: this.getWhitelistEnabled(),
         announcement: this.getConfig("announcement", ""),
         blockLinks: this.getBlockLinks(),
-        bannedWords: this.getConfig("banned_words", ""),
+        bannedWords: viewerRole === "owner" ? this.getConfig("banned_words", "") : "",
         bannedWordsCount: this.getBannedWords().length,
         onlineUsers: this.getOnlineUsernames(),
       })
@@ -389,7 +386,6 @@ export class Chat extends Server {
       }
     }
 
-    // Broadcast ephemeral typing indicator (do not broadcast if user is currently muted)
     if (data.type === "typing") {
       if ((user.muted_until || 0) > Date.now()) return;
       this.broadcast(
@@ -405,7 +401,6 @@ export class Chat extends Server {
 
       const now = Date.now();
 
-      // 1. Check Temporary Mute / Timeout
       if ((user.muted_until || 0) > now) {
         const secsLeft = Math.ceil(((user.muted_until || 0) - now) / 1000);
         const label =
@@ -419,7 +414,6 @@ export class Chat extends Server {
         return;
       }
 
-      // 2. Word & Link Filter (exempt owner)
       if (user.role !== "owner") {
         if (this.getBlockLinks() && /(https?:\/\/|www\.|\.[a-z]{2,}\/)/i.test(text)) {
           connection.send(
@@ -442,7 +436,6 @@ export class Chat extends Server {
           return;
         }
 
-        // 3. Rate Limit & Repeat Check
         const cleanText = text.toLowerCase();
         const state = connection.state || {};
         const timestamps = (state.msgTimestamps || []).filter((t) => now - t < 10_000);
@@ -535,11 +528,11 @@ export class Chat extends Server {
       const next = this.getWhitelistEnabled() ? "0" : "1";
       this.setConfig("whitelist_enabled", next);
       this.broadcast(JSON.stringify({ type: "whitelist", enabled: next === "1" }));
-      this.sendAdminData(connection);
+      this.sendAdminData(connection, user.role);
     }
 
     if (data.type === "get_admin_data" && (user.role === "owner" || user.role === "mod")) {
-      this.sendAdminData(connection);
+      this.sendAdminData(connection, user.role);
     }
 
     if (data.type === "admin_action" && (user.role === "owner" || user.role === "mod")) {
@@ -554,7 +547,7 @@ export class Chat extends Server {
       } else if (action === "toggle_block_links") {
         const next = this.getBlockLinks() ? "0" : "1";
         this.setConfig("block_links", next);
-      } else if (action === "set_banned_words") {
+      } else if (action === "set_banned_words" && user.role === "owner") {
         const words = String(data.words || "").trim().slice(0, 2000);
         this.setConfig("banned_words", words);
       } else if (action === "set_custom_tag" && user.role === "owner" && targetUser) {
@@ -709,7 +702,7 @@ export class Chat extends Server {
         );
       }
 
-      this.sendAdminData(connection);
+      this.sendAdminData(connection, user.role);
     }
 
     if (data.type === "change_own_pass") {
