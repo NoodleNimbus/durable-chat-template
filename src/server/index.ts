@@ -32,6 +32,19 @@ interface ConnState {
 
 const VALID_TAG_COLORS = new Set(["red", "orange", "yellow", "green", "blue", "purple"]);
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesBannedWord(text: string, bannedWords: string[]): boolean {
+  for (const w of bannedWords) {
+    if (!w) continue;
+    const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(w)}(?:$|[^a-z0-9])`, "i");
+    if (pattern.test(text)) return true;
+  }
+  return false;
+}
+
 async function hashPass(password: string): Promise<string> {
   const data = new TextEncoder().encode(password + "cf-chat-salt-v1");
   const buf = await crypto.subtle.digest("SHA-256", data);
@@ -404,10 +417,8 @@ export class Chat extends Server {
           return;
         }
 
-        const lowerText = text.toLowerCase();
         const bannedWords = this.getBannedWords();
-        const matchedWord = bannedWords.find((w) => lowerText.includes(w));
-        if (matchedWord) {
+        if (matchesBannedWord(text, bannedWords)) {
           connection.send(
             JSON.stringify({
               type: "error",
@@ -418,7 +429,7 @@ export class Chat extends Server {
         }
 
         // 3. Rate Limit & Repeat Check
-        const cleanText = lowerText;
+        const cleanText = text.toLowerCase();
         const state = connection.state || {};
         const timestamps = (state.msgTimestamps || []).filter((t) => now - t < 10_000);
         const recentTexts = state.recentTexts || [];
@@ -530,7 +541,7 @@ export class Chat extends Server {
         const next = this.getBlockLinks() ? "0" : "1";
         this.setConfig("block_links", next);
       } else if (action === "set_banned_words") {
-        const words = String(data.words || "").trim().slice(0, 500);
+        const words = String(data.words || "").trim().slice(0, 2000);
         this.setConfig("banned_words", words);
       } else if (action === "set_custom_tag" && user.role === "owner" && targetUser) {
         const cleanTag = String(data.tagText || "").trim().slice(0, 16);
