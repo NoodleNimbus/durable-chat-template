@@ -37,9 +37,23 @@ function escapeRegExp(str: string): string {
 }
 
 function matchesBannedWord(text: string, bannedWords: string[]): boolean {
-  for (const w of bannedWords) {
+  for (const rawWord of bannedWords) {
+    const w = rawWord.trim();
     if (!w) continue;
-    const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(w)}(?:$|[^a-z0-9])`, "i");
+
+    let corePattern: string;
+    if (w.includes("*")) {
+      // Replace each '*' with '[a-z0-9]*' so wildcards work at the start, middle, or end
+      corePattern = w
+        .split("*")
+        .map((part) => escapeRegExp(part))
+        .join("[a-z0-9]*");
+    } else {
+      // Exact whole-word match plus common English suffixes
+      corePattern = `${escapeRegExp(w)}(?:s|es|ed|ing|er|ers|y)?`;
+    }
+
+    const pattern = new RegExp(`(?:^|[^a-z0-9])${corePattern}(?:$|[^a-z0-9])`, "i");
     if (pattern.test(text)) return true;
   }
   return false;
