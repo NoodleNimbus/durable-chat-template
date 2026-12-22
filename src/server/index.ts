@@ -222,6 +222,7 @@ export class Chat extends Server {
         announcement: this.getConfig("announcement", ""),
         blockLinks: this.getBlockLinks(),
         bannedWords: this.getConfig("banned_words", ""),
+        bannedWordsCount: this.getBannedWords().length,
         onlineUsers: this.getOnlineUsernames(),
       })
     );
