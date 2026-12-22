@@ -105,9 +105,10 @@ function App() {
   const [onlineDropdownOpen, setOnlineDropdownOpen] = useState(false);
   const lastTypingSentRef = useRef<number>(0);
 
-  // Word & link filter settings (Admin/Mod panel — hidden & masked by default)
+  // Word & link filter settings (Owner-only edit, hidden by default)
   const [blockLinks, setBlockLinks] = useState(false);
   const [bannedWordsDraft, setBannedWordsDraft] = useState("");
+  const [bannedWordsCount, setBannedWordsCount] = useState(0);
   const [showBannedWords, setShowBannedWords] = useState(false);
 
   // Owner custom tag editor state inside Panel
@@ -179,6 +180,7 @@ function App() {
         setAnnouncementDraft(data.announcement || "");
         setBlockLinks(!!data.blockLinks);
         setBannedWordsDraft(data.bannedWords || "");
+        setBannedWordsCount(Number(data.bannedWordsCount) || 0);
         if (Array.isArray(data.onlineUsers)) {
           setOnlineUsers(data.onlineUsers);
         }
@@ -207,7 +209,6 @@ function App() {
     },
   });
 
-  // Clean up expired typing indicators every second
   useEffect(() => {
     const timer = setInterval(() => {
       const now = Date.now();
@@ -227,14 +228,12 @@ function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Register online presence immediately whenever session changes or reconnects
   useEffect(() => {
     if (session?.token && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: "presence", token: session.token }));
     }
   }, [session?.token, socket]);
 
-  // Start at the bottom on load/login, and auto-scroll smoothly when near the bottom
   useEffect(() => {
     const container = chatContainerRef.current;
     if (!container || messages.length === 0) return;
@@ -452,10 +451,12 @@ function App() {
   });
   const onlineCount = sortedAdminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
   const activeTypers = Object.keys(typingUsers);
-  const activeBannedWordCount = bannedWordsDraft
-    .split(",")
-    .map((w) => w.trim())
-    .filter(Boolean).length;
+  const displayedBannedWordCount = isOwner
+    ? bannedWordsDraft
+        .split(",")
+        .map((w) => w.trim())
+        .filter(Boolean).length
+    : bannedWordsCount;
 
   return (
     <div
@@ -692,46 +693,57 @@ function App() {
             )}
           </form>
 
-          {/* Word Filter Editor (Hidden & Masked by Default) */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                onClick={() => setShowBannedWords((v) => !v)}
-                style={{ fontSize: 12 }}
-              >
-                {showBannedWords ? "Hide Word Filter ▲" : "Edit Word Filter ▼"}
-              </button>
-              <span style={{ fontSize: 11, color: "#6b7280" }}>
-                (
-                {activeBannedWordCount > 0
-                  ? `${activeBannedWordCount} blocked ${activeBannedWordCount === 1 ? "word" : "words"} active`
-                  : "No blocked words"}
-                )
-              </span>
-            </div>
+          {/* Word Filter Editor (Owner-only, hidden by default) */}
+          {isOwner ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => setShowBannedWords((v) => !v)}
+                  style={{ fontSize: 12 }}
+                >
+                  {showBannedWords ? "Hide Word Filter ▲" : "Edit Word Filter ▼"}
+                </button>
+                <span style={{ fontSize: 11, color: "#6b7280" }}>
+                  (
+                  {displayedBannedWordCount > 0
+                    ? `${displayedBannedWordCount} blocked ${displayedBannedWordCount === 1 ? "word" : "words"} active`
+                    : "No blocked words"}
+                  )
+                </span>
+              </div>
 
-            {showBannedWords && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  runAdminAction("set_banned_words", undefined, { words: bannedWordsDraft });
-                  setShowBannedWords(false);
-                  alert("Blocked words updated!");
-                }}
-                style={{ display: "flex", gap: 6 }}
-              >
-                <input
-                  type="password"
-                  placeholder="Blocked words (comma-separated)..."
-                  value={bannedWordsDraft}
-                  onChange={(e) => setBannedWordsDraft(e.target.value)}
-                  style={{ flex: 1, padding: 4 }}
-                />
-                <button type="submit">Save & Hide</button>
-              </form>
-            )}
-          </div>
+              {showBannedWords && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    runAdminAction("set_banned_words", undefined, { words: bannedWordsDraft });
+                    setShowBannedWords(false);
+                    alert("Blocked words updated!");
+                  }}
+                  style={{ display: "flex", gap: 6 }}
+                >
+                  <input
+                    type="text"
+                    placeholder="Blocked words (comma-separated, supports * wildcards)..."
+                    value={bannedWordsDraft}
+                    onChange={(e) => setBannedWordsDraft(e.target.value)}
+                    style={{ flex: 1, padding: 4 }}
+                  />
+                  <button type="submit">Save & Hide</button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: "#6b7280" }}>
+              Word Filter:{" "}
+              <strong>
+                {displayedBannedWordCount > 0
+                  ? `${displayedBannedWordCount} blocked ${displayedBannedWordCount === 1 ? "word" : "words"} active (Owner-managed)`
+                  : "No blocked words (Owner-managed)"}
+              </strong>
+            </div>
+          )}
 
           {/* Whitelist Add Form */}
           <form
