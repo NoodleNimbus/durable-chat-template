@@ -105,9 +105,10 @@ function App() {
   const [onlineDropdownOpen, setOnlineDropdownOpen] = useState(false);
   const lastTypingSentRef = useRef<number>(0);
 
-  // Word & link filter settings (Admin/Mod panel)
+  // Word & link filter settings (Admin/Mod panel — hidden & masked by default)
   const [blockLinks, setBlockLinks] = useState(false);
   const [bannedWordsDraft, setBannedWordsDraft] = useState("");
+  const [showBannedWords, setShowBannedWords] = useState(false);
 
   // Owner custom tag editor state inside Panel
   const [editingTagUser, setEditingTagUser] = useState<string | null>(null);
@@ -348,6 +349,7 @@ function App() {
     if (!session) return;
     setPanelOpen(true);
     setEditingTagUser(null);
+    setShowBannedWords(false);
     socket.send(JSON.stringify({ type: "get_admin_data", token: session.token }));
   }
 
@@ -392,6 +394,7 @@ function App() {
     setSession(null);
     setPanelOpen(false);
     setEditingTagUser(null);
+    setShowBannedWords(false);
     setSpamWarning(null);
     setReplyingTo(null);
     setOnlineDropdownOpen(false);
@@ -449,6 +452,10 @@ function App() {
   });
   const onlineCount = sortedAdminUsers.filter((u) => onlineSet.has(u.username.toLowerCase())).length;
   const activeTypers = Object.keys(typingUsers);
+  const activeBannedWordCount = bannedWordsDraft
+    .split(",")
+    .map((w) => w.trim())
+    .filter(Boolean).length;
 
   return (
     <div
@@ -685,23 +692,46 @@ function App() {
             )}
           </form>
 
-          {/* Word Filter Editor */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              runAdminAction("set_banned_words", undefined, { words: bannedWordsDraft });
-              alert("Blocked words updated!");
-            }}
-            style={{ display: "flex", gap: 6 }}
-          >
-            <input
-              placeholder="Blocked words (comma-separated, e.g. word1, word2)..."
-              value={bannedWordsDraft}
-              onChange={(e) => setBannedWordsDraft(e.target.value)}
-              style={{ flex: 1, padding: 4 }}
-            />
-            <button type="submit">Save Words</button>
-          </form>
+          {/* Word Filter Editor (Hidden & Masked by Default) */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setShowBannedWords((v) => !v)}
+                style={{ fontSize: 12 }}
+              >
+                {showBannedWords ? "Hide Word Filter ▲" : "Edit Word Filter ▼"}
+              </button>
+              <span style={{ fontSize: 11, color: "#6b7280" }}>
+                (
+                {activeBannedWordCount > 0
+                  ? `${activeBannedWordCount} blocked ${activeBannedWordCount === 1 ? "word" : "words"} active`
+                  : "No blocked words"}
+                )
+              </span>
+            </div>
+
+            {showBannedWords && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  runAdminAction("set_banned_words", undefined, { words: bannedWordsDraft });
+                  setShowBannedWords(false);
+                  alert("Blocked words updated!");
+                }}
+                style={{ display: "flex", gap: 6 }}
+              >
+                <input
+                  type="password"
+                  placeholder="Blocked words (comma-separated)..."
+                  value={bannedWordsDraft}
+                  onChange={(e) => setBannedWordsDraft(e.target.value)}
+                  style={{ flex: 1, padding: 4 }}
+                />
+                <button type="submit">Save & Hide</button>
+              </form>
+            )}
+          </div>
 
           {/* Whitelist Add Form */}
           <form
